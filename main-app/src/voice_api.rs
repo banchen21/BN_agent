@@ -80,18 +80,23 @@ pub async fn voice_chat(
     };
     let _ = tokio::fs::remove_file(&wav_path).await;
 
-    let transcript = match transcribe(wav).await {
-        Ok(text) => text,
+    let speech = match transcribe(wav).await {
+        Ok(speech) => speech,
         Err(e) => {
             return HttpResponse::BadGateway()
                 .json(serde_json::json!({ "error": e, "stage": "asr" }))
         }
     };
-    if transcript.is_empty() {
+    let transcript = speech.text.clone();
+    let perception = speech.perception();
+    // 纯标点同样视为「没有内容」：SenseVoice 对着静音/呼吸会强行输出「。」，
+    // 放过去会让 Agent 对着一句标点自说自话。
+    let has_text = transcript.chars().any(|c| c.is_alphanumeric());
+    if !has_text && perception.is_empty() {
         return HttpResponse::UnprocessableEntity().json(serde_json::json!({
             "error": "没有识别到语音内容",
             "stage": "asr",
-            "transcript": "",
+            "transcript": transcript,
         }));
     }
 
@@ -102,7 +107,17 @@ pub async fn voice_chat(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "android".to_string());
 
-    let reply = match run_chat(&state, &transcript, peer_id, user_name, source).await {
+    let chat_message = if !has_text {
+        format!("（系统感知：{perception}。对方没有说话，只有这个声音。）")
+    } else if perception.is_empty() {
+        transcript.clone()
+    } else {
+        format!(
+            "{transcript}\n\n（系统感知：刚才这段语音里还有{perception}。\
+             请自然地把这个语气/声音纳入回应，但不要复述这些标签。）"
+        )
+    };
+    let reply = match run_chat(&state, &chat_message, peer_id, user_name, source).await {
         Ok(resp) => resp.content.trim().to_string(),
         Err((code, message)) => {
             return HttpResponse::build(
@@ -117,10 +132,16 @@ pub async fn voice_chat(
         }
     };
     if reply.is_empty() {
-        return HttpResponse::BadGateway().json(serde_json::json!({
-            "error": "模型返回了空回复",
-            "stage": "chat",
+        // 内核刻意不补写死的兜底话：这轮就是没话说。语音端点也按静默返回，
+        // 别把「不回应」变成 502 —— 那会让客户端把我方消息标成发送失败并弹提示。
+        log::warn!("[voice] 本轮无正文，静默不回应（transcript_len={}）", transcript.len());
+        return HttpResponse::Ok().json(serde_json::json!({
             "transcript": transcript,
+            "reply": "",
+            "audio_base64": "",
+            "audio_mime": "audio/wav",
+            "duration_secs": 0,
+            "silent": true,
         }));
     }
 
@@ -179,7 +200,36 @@ async fn convert_to_wav(input: &Path, output: &Path) -> Result<(), String> {
     }
 }
 
-async fn transcribe(wav: Vec<u8>) -> Result<String, String> {
+#[derive(Debug, Default)]
+struct AsrSpeech {
+    text: String,
+    event: String,
+    summary: String,
+    emotion: String,
+}
+
+impl AsrSpeech {
+    fn perception(&self) -> String {
+        let event = self.event.trim();
+        let emotion = self.emotion.trim();
+        let has_event = !event.is_empty() && !matches!(event, "语音" | "Speech");
+        let has_emotion = !emotion.is_empty() && !matches!(emotion, "平静" | "不明");
+        if !has_event && !has_emotion {
+            return String::new();
+        }
+        if !self.summary.trim().is_empty() {
+            return self.summary.trim().to_string();
+        }
+        match (has_event, has_emotion) {
+            (true, true) => format!("{event}，情绪{emotion}"),
+            (true, false) => event.to_string(),
+            (false, true) => format!("情绪{emotion}"),
+            (false, false) => String::new(),
+        }
+    }
+}
+
+async fn transcribe(wav: Vec<u8>) -> Result<AsrSpeech, String> {
     let url = std::env::var("VOICE_ASR_URL").unwrap_or_else(|_| DEFAULT_ASR_URL.to_string());
     let boundary = format!("----bnvoice{}", uuid::Uuid::new_v4().simple());
     let mut body = Vec::with_capacity(wav.len() + 256);
@@ -213,12 +263,26 @@ async fn transcribe(wav: Vec<u8>) -> Result<String, String> {
     }
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("ASR 响应解析失败：{e}"))?;
-    Ok(value
+    let text = value
         .get("text")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
-        .to_string())
+        .to_string();
+    let field = |name: &str| {
+        value
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Ok(AsrSpeech {
+        text,
+        event: field("event"),
+        summary: field("summary"),
+        emotion: field("emotion"),
+    })
 }
 
 pub(crate) async fn synthesize(text: &str) -> Result<Vec<u8>, String> {

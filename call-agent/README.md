@@ -1,5 +1,10 @@
 # call-agent · 悦悦 LiveKit Agent（全双工语音 + 视频订阅 + 视觉理解）
 
+> **Legacy / 已停用**：当前生产通话由 `plugins/call-livekit-plugin` 在 main-app 进程内
+> 直接接房，使用与文字聊天相同的 `peer_id`、人设、记忆和历史。不要再同时启动本目录的
+> Python worker；它走 yueyue 8877 的独立 `/api/chat` 历史，会把同一通电话切成第二个人格。
+> 本目录仅保留作历史参考和迁移对照。
+
 `E:\BN_agent\call-agent` 是 BN_agent 通话链路的 Python sidecar：
 以 `agent_name="yueyue"` 注册 LiveKit Agent worker，由 call-backend（main-app :18080）
 通过 `AgentDispatchService.CreateDispatch` 显式派发入会。
@@ -24,11 +29,13 @@ call-agent/
   yueyue.py               8877 异步客户端（ASR / chat SSE / tts_stream SSE / interrupt）
   plugins.py              LiveKit STT / LLM / TTS 插件 + 视觉工具标签解析
   bargein.py              全双工打断控制器（duck / 短附和 / 真插话 / VAD 兜底）
+  attention.py            注意力层（谁在说话 / 要不要接 / 要不要记住）
   frames.py               用户摄像头最新帧缓存（AgentSession.video_sampler）
   vision.py               视觉理解客户端（magpie / openai / bn_agent 三种 provider）
   persona.py              人设与记忆加载
   scripts/selftest.py     无客户端自测（入会 / 问候 / 语音 / 视频 / 视觉 / 挂断）
   scripts/bargein_test.py 边听边说自测（短附和 / speaking 插话 / thinking 插话）
+  scripts/attention_test.py 注意力层场景自测（13 个场景，不需要 LiveKit）
   start-agent.cmd         后台启动，日志写 logs\agent.out.log
   start-agent-console.cmd 前台启动（Ctrl+C 退出）
   requirements.txt
@@ -87,7 +94,11 @@ worker 自带 HTTP 健康端口 **:8081**（`curl http://127.0.0.1:8081/`）。
 | `greeting` | `喂？` | 等真人入会后说第一句；置空则不打招呼 |
 | `worker_http_port` | `8081` | worker 健康端口 |
 | `turn.framework_interrupt_min_duration` | `3.0` | 框架 VAD 兜底打断阈值（避免 0.8s 误打断） |
+| `turn.vad_prefix_padding` | `0.7` | VAD 前置补白（0.4 时实测会吃掉首字） |
 | `bargein.duck_gain` | `0.45` | 用户开口时 TTS 音量 |
+| `attention.mode` | `hybrid` | `rules` / `hybrid` / `llm`，见"注意力层" |
+| `attention.vocatives` | 悦悦/月月/月悦… | 称呼词，命中即视为在叫她 |
+| `attention.llm.model` | `deepseek/deepseek-flash` | 异步标注用模型（走 magpie `:3425/v1`） |
 | `video.max_fps` | `1.0` | 最新帧采样频率 |
 | `video.max_width` | `960` | 截图缩放宽度 |
 | `vision.provider` | `magpie` | `magpie` / `openai` / `bn_agent` |
@@ -137,6 +148,59 @@ bargein: restore tts volume
 > 提示：真机外放时建议戴耳机，避免 AI 的声音被麦克风收回去造成自打断
 > （客户端 AEC/NS 默认开启；agent 侧不做额外回声消除）。
 
+## 注意力层（谁在说话）· `attention.py`
+
+目标不是"过滤噪音"，而是**像人一样在场**：听到了一切，但只在合适的时候开口。
+所以这一层**不丢弃任何一句话** —— 被静默的句子照样进 `AmbientMemory`（环境记忆），
+只是不产生回复。
+
+每句话四选一：
+
+| 动作 | 含义 | 实际行为 |
+| --- | --- | --- |
+| `reply` | 在跟她说 | 正常走 ASR→LLM→TTS |
+| `backchannel` | 只是附和（嗯/哦/对） | 直接吐一个短音（`嗯/嗯嗯/诶`），不调 8877 生成 |
+| `silent` | 旁人 / 电视 / 噪声 | 不产生 transcript，进环境记忆 |
+| `remember` | 无关但值得记住 | 同 silent，但打"值得记"标记 |
+
+判定是**同步规则**，实测平均 **0.02ms**（13 个场景），永远不会拖慢一轮对话：
+
+1. 回声：与最近一句 TTS 的包含度 ≥ `echo_similarity`（外放必现，用
+   `containment()` 而不是 `SequenceMatcher.ratio()`，后者会被长度差稀释）
+2. 点名 / 疑问 / 请求 / 短促打断 / 开场问候（"喂""在吗"）→ `reply`
+3. 纯附和 → `backchannel`
+4. 句首出现"老公/妈/你们…"→ `silent`（她在对家人说话，别插嘴）
+5. 极低声 + 极短 → `silent`（噪声碎片）
+6. 长段（≥`media_min_secs` 且 ≥`media_min_chars`）或播报腔词汇 ≥2 → `silent`
+7. 其余灰区 → `reply`（宁可多接一句，不可漏掉指令）
+
+**LLM 不进实时链路**。`deepseek/deepseek-flash` 实测 p50 **1.66s**
+（n=6，min 1235 / max 2412ms），同一句重复判定还会摆动；放进主链路就是每句话多等 1.6 秒。
+所以 LLM 只做**异步语义标注**：判断这句"像人说的话 / 像电视广播 / 含值得记住的信息"，
+结果写进环境记忆，并产出两个调参指标：
+
+- `missed`：规则静默了，但其实像人在说话（漏接）
+- `false_reply`：规则接话了，但其实像电视广播（误接）
+
+下一轮回复时，`take_recall()` 的"刚才好像漏听的一句"和 `take_notable()` 的
+"值得顺口提一句的内容"会作为系统补充塞进 prompt（电视/对家人说的内容不进取，
+否则她会突然跟你聊剧情）。
+
+模式（`config.json` → `attention.mode`）：
+
+| mode | 行为 | 用途 |
+| --- | --- | --- |
+| `rules` | 纯规则，不调 LLM | 离线/无网关 |
+| `hybrid`（默认） | 规则实时决策 + LLM 异步标注 | 正常通话 |
+| `llm` | 灰区同步等 LLM | 只做对比实验（明显变慢） |
+
+> 判断层用的是用户自己的模型：`deepseek/deepseek-flash` + `reasoning_effort=none`
+> 走 magpie `:3425/v1`。`group/ds-v4.1` 即使关掉 thinking 也会烧 reasoning token
+> （3s 才回、`content=None`），不适合做原子判断。
+
+下一步（未做）：`sherpa-onnx` 的 `SpeakerEmbeddingExtractor` 做主人声纹注册。
+文本规则分不清"自言自语"和"电视旁白"，声纹能一刀切开；接口已按"传感器"预留。
+
 ## 视频与视觉理解
 
 标准路径：LiveKit WebRTC 视频轨 → `RoomOptions(video_input=True)` →
@@ -185,7 +249,17 @@ LLM 输出 `<look>问题</look>` / `<snapshot/>` / `<tool_call>{"name":...}</too
 
 :: 视觉 provider 单测（不需要 LiveKit / 通话，直接发一张图）
 .venv\Scripts\python.exe scripts\vision_test.py
+
+:: 注意力层场景自测（13 个场景，不需要 LiveKit；--no-llm 只跑规则）
+.venv\Scripts\python.exe scripts\attention_test.py --no-llm
+.venv\Scripts\python.exe scripts\attention_test.py
 ```
+
+注意力层实测（2026-11-13，本机）：
+
+- 规则模式 13/13 通过，决策延迟 **平均 0.02ms / 最大 0.06ms**；
+- 异步标注 6 条花 1.9s（并发 2），who=media 2 条、human 2 条、backchannel 1 条，全部符合预期；
+- `deepseek/deepseek-flash` 标注单条 **0.40–1.06s**（早期冷启动测到 1.2–2.6s）。
 
 实测结果（2026-11-11 18:33，本机，最终代码）：
 

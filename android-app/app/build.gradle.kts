@@ -43,6 +43,24 @@ android {
                 "proguard-rules.pro",
             )
         }
+        // 性能验收包：和 release 一样 isDebuggable=false（ART 会做 AOT 编译、去掉调试钩子、
+        // Compose 也不再挂调试/检查代码），但用 debug 签名并带上 local.properties 里的
+        // API Key，方便直接装到真机上对比手感。
+        //
+        // 判断「滑不滑」一定要用这个包：debug 包的 Compose 重组开销大约是它的 2~3 倍，
+        // 用它测出来的卡顿不代表线上表现。
+        create("perf") {
+            initWith(getByName("release"))
+            isDebuggable = false
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            buildConfigField(
+                "String",
+                "DEFAULT_API_KEY",
+                "\"${localProps.getProperty("shiyu.apiKey", "")}\"",
+            )
+        }
     }
 
     compileOptions {

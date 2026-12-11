@@ -67,7 +67,7 @@ impl Plugin for TimePlugin {
     fn snapshot(&self) -> Option<String> {
         let now = chrono::Local::now();
         Some(format!(
-            "【time_plugin】当前系统时间: {}",
+            "【time_plugin】当前系统时间: {}（时间只用来理解对方的话，不要在回复里反复提现在几点、早中晚）。",
             now.format("%Y-%m-%d %H:%M:%S")
         ))
     }

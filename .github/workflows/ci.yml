@@ -9,6 +9,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 铁律门禁（docs/CODE-RULES.md）：死代码压制只能减少、写死的话术不许回归。
+  # 放 ubuntu 上跑，几秒钟，失败就卡住合并。
+  code-rules:
+    name: Code rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 铁律：死代码 / 写死话术
+        run: bash tools/check-code-rules.sh
+
   build-test:
     name: Build & Test
     # 项目含 Windows 平台依赖（如 wechat-claw 的 ilink SDK），使用 windows runner 与开发环境一致

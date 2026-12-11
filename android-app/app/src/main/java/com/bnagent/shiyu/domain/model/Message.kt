@@ -40,10 +40,25 @@ enum class MessageStatus(val label: String) {
 }
 
 /**
+ * 回复引用：发送时把被引用消息的「谁 + 摘要」固化进新气泡。
+ *
+ * 不引用原消息对象：原消息之后可能被删除，引用块仍然要能完整显示。
+ */
+@Serializable
+data class MessageQuote(
+    /** 被引用消息的 id（仅用于取消回复 / 高亮等本机判断）。 */
+    val messageId: String,
+    /** 展示名：「我」或会话 / 群成员名。 */
+    val name: String,
+    /** 摘要文本（长消息由 UI 截断到两行）。 */
+    val text: String,
+)
+
+/**
  * 单条消息（设计规格 6.3）。
  *
  * 持久化：kotlinx.serialization 多态（sealed interface + `type` 判别字段）。
- * - 文本 / 图片 / 文件 / 语音 / 系统分隔 5 种；
+ * - 文本 / 图片 / 文件 / 语音 / 通话记录 / 系统分隔 6 种；
  * - `who` 仅群聊对方消息用于显示发送者名，单聊为 null；
  * - `time` 为展示用时间字符串（`09:14`），系统分隔放在 [Message.System.text]；
  * - `status` 仅我方消息有值。
@@ -67,6 +82,8 @@ sealed interface Message {
         override val time: String? = null,
         override val status: MessageStatus? = null,
         override val who: String? = null,
+        /** 回复引用（长按「回复」后发出的消息带这个字段）。 */
+        val quote: MessageQuote? = null,
     ) : Message
 
     @Serializable
@@ -91,6 +108,14 @@ sealed interface Message {
         val fileName: String,
         /** 展示用大小（如 `2.4 MB`）。 */
         val sizeLabel: String,
+        /** 本地文件绝对路径（刚发出去 / 已下载）；只有服务端副本时为 null。 */
+        val localPath: String? = null,
+        /** MIME 类型，决定用哪个系统应用打开。 */
+        val mimeType: String? = null,
+        /** 文件字节数；未知为 0。 */
+        val sizeBytes: Long = 0L,
+        /** 服务端下载地址（历史回填 / 换机后）。 */
+        val downloadUrl: String? = null,
         override val time: String? = null,
         override val status: MessageStatus? = null,
         override val who: String? = null,
@@ -167,6 +192,26 @@ fun Message.previewText(): String = when (this) {
 fun Message.conversationPreview(isGroup: Boolean): String {
     val base = previewText()
     return if (isGroup && sender == MessageSender.THEM && !who.isNullOrBlank()) "$who：$base" else base
+}
+
+/** 长按「回复」时固化进引用块的一行摘要（与气泡类型对应，便于一眼认出引用了什么）。 */
+fun Message.quotePreview(): String = when (this) {
+    is Message.Text -> content
+    is Message.Image -> "[图片]" + (alt?.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty())
+    is Message.File -> "[文件] $fileName"
+    is Message.Voice -> "[语音]" + (transcript?.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty())
+    is Message.Call -> summary
+    is Message.System -> text
+}
+
+/** 长按「复制」可写进剪贴板的文字；没有可复制内容时返回 null。 */
+fun Message.copyableText(): String? = when (this) {
+    is Message.Text -> content
+    is Message.Image -> alt?.takeIf { it.isNotBlank() }
+    is Message.File -> fileName.takeIf { it.isNotBlank() }
+    is Message.Voice -> transcript?.takeIf { it.isNotBlank() }
+    is Message.Call -> summary
+    is Message.System -> null
 }
 
 /** 复制一份带指定状态的消息（系统消息原样返回）。 */

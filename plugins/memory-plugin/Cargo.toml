@@ -16,3 +16,6 @@ chrono = "0.4"
 actix = "0.13"
 rusqlite = { version = "0.31", features = ["bundled"] }
 tokio = { version = "1", features = ["rt"] }
+# 语义召回用轻量 HTTP 客户端：纯 std::net 实现，不依赖 tokio runtime。
+# （reqwest::blocking 内部持有 runtime，在 actix 线程里 drop 会 panic）
+ureq = { version = "2", default-features = false, features = ["json"] }

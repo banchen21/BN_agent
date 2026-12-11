@@ -285,6 +285,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-device-plugin"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "plugin-interface",
+ "serde_json",
+]
+
+[[package]]
+name = "agent-tools-plugin"
+version = "0.1.0"
+dependencies = [
+ "actix-rt",
+ "globset",
+ "plugin-interface",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -303,6 +327,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "album-plugin"
+version = "0.3.0"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "plugin-interface",
+ "serde_json",
 ]
 
 [[package]]
@@ -794,6 +828,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bstr"
+version = "1.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
+dependencies = [
+ "memchr",
+ "serde_core",
+]
+
+[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -844,6 +888,7 @@ version = "0.1.0"
 dependencies = [
  "actix-rt",
  "base64 0.22.1",
+ "futures-util",
  "hmac",
  "livekit",
  "log",
@@ -2154,6 +2199,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 
 [[package]]
+name = "globset"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e47d37d2ae4464254884b60ab7071be2b876a9c35b696bd018ddcc76847309cd"
+dependencies = [
+ "aho-corasick",
+ "bstr",
+ "log",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2634,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "image-gen-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "log",
@@ -2791,6 +2849,18 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "jev-plugin"
+version = "0.1.0"
+dependencies = [
+ "actix-rt",
+ "log",
+ "plugin-interface",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "jni"
@@ -3237,9 +3307,12 @@ dependencies = [
  "chrono",
  "csv",
  "dotenvy",
+ "encoding_rs",
  "fern",
+ "flate2",
  "futures-executor",
  "futures-util",
+ "image",
  "libloading",
  "log",
  "parking_lot",
@@ -3253,6 +3326,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -3312,6 +3386,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "ureq",
 ]
 
 [[package]]
@@ -6061,6 +6136,20 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "ureq"
+version = "2.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "url",
+]
 
 [[package]]
 name = "url"

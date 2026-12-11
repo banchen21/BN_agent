@@ -1,19 +1,19 @@
 # BN_agent LiveKit 通话后端
 
-独立于 OpenIM 的 LiveKit 部署：LiveKit server（本目录）+ `call-livekit-plugin`（建房/token/dispatch）
-+ 浏览器通话页（`/call`，PC / 手机通用）。
+独立于 OpenIM 的 LiveKit 部署：LiveKit server（本目录）+ `call-livekit-plugin`（建房/token/内置接话）
++ 浏览器通话页（`/call`，PC / 手机通用）。当前不再需要独立的 `call-agent` worker。
 
 ```
 手机/PC 浏览器 ── HTTPS 18443 ──> main-app (0.0.0.0:18080 / 18443)
     │                                │  /api/call/start|end|health
     │                                ▼
     │                         call-livekit-plugin ── HTTP Twirp ──> LiveKit 127.0.0.1:7880
-    │                                └── dispatch agent_name=yueyue
+    │                                └── 自签 agent token，直接进房接话
     │
     ├── wss 7443（Caddy TLS 终止）──> LiveKit 7880（信令）
     └── WebRTC 媒体：tcp 7881 / udp 7882-7892 ──> LiveKit
                                                     ▲
-                                    call-agent (yueyue) ┘
+                                     内置 yueyue agent ┘
 ```
 
 ## 1. 端口
@@ -118,7 +118,7 @@ MSYS_NO_PATHCONV=1 openssl x509 -req -in tls/server.csr -CA tls/ca.crt -CAkey tl
 | `api_url` | `http://127.0.0.1:7880` | 服务端 Twirp（本机直连，不走 Caddy） |
 | `api_key` / `api_secret` | 与 livekit.yaml 一致 | LiveKit 鉴权 |
 | `api_ca_cert` | 空 | 仅当 `api_url` 为 https 时填写 CA 路径 |
-| `agent_name` | `yueyue` | start 时 dispatch 的 agent |
+| `agent_name` | `yueyue` | 内置接话 agent 的名称（只用于展示/兼容字段） |
 | `room_prefix` | `ai-call-` | 房间名前缀 |
 | `default_media_type` | `audio` | `audio` / `video` |
 | `ice_servers` | `[]` | 额外 STUN/TURN URL 列表 |
@@ -172,7 +172,7 @@ curl -X POST http://127.0.0.1:18080/api/call/start \
   "room": "ai-call-alice-1762850000123",
   "identity": "user-alice",
   "mediaType": "audio",
-  "agent": { "name": "yueyue", "dispatched": true, "dispatchId": "..." },
+  "agent": { "name": "yueyue", "joined": true },
   "iceServers": [],
   "expiresInSecs": 3600
 }
@@ -181,7 +181,7 @@ curl -X POST http://127.0.0.1:18080/api/call/start \
 - 房间名：`<room_prefix><userID>-<毫秒时间戳>` → `ai-call-<userID>-<ts>`
 - 参与方 identity：默认 `user-<userID>`；可传 `identity` 覆盖
 - 同时调用 `AgentDispatchService/CreateDispatch`，`agent_name=<agent_name>`
-- agent worker 未上线时接口仍返回 200，`agent.dispatched=false` 且带 `agent.warning`
+- 内置 agent 进房失败时接口仍返回 200，`agent.joined=false` 且带 `agent.warning`
 - 同名房间已存在不报错（时间戳保证唯一）
 
 ### POST /api/call/end
@@ -240,16 +240,16 @@ LiveKit 不可达时返回 503。
 页面静态依赖：`deploy/livekit/static/livekit-client.umd.js`
 （livekit-client 2.23.0，本地加载失败时回退 unpkg CDN）。
 
-## 7. 与 call-agent 的约定
+## 7. 通话与会话约定
 
 - **room**：`ai-call-<userID>-<毫秒时间戳>`（前缀可通过 `room_prefix` 改）
 - **participant identity**：默认 `user-<userID>`；agent 侧把 `user-` 开头且非
   AGENT kind 的参与者视为真人
-- **dispatch**：`CreateDispatch { room, agent_name: "yueyue", metadata }`；
-  agent worker 必须以 `agent_name="yueyue"` 注册（`WorkerOptions(agent_name="yueyue")`）
-- **agent 连接地址**：同机直接用 `ws://127.0.0.1:7880`（无需 TLS/CA）；不要用 7443
-- **metadata**（JSON 字符串）：
-  `{"userID","identity","mediaType","room","source":"bn-call"}`
+- **peer_id**：Android 必须传 `android:<conversationId>`。主后端据此复用与文字聊天相同的
+  人设、记忆和会话历史；缺失时 Android 通话会被拒绝，不再静默回退到 `android:yueyue`。
+- **agent 进房**：`call-livekit-plugin` 用自签 agent token 直接 `Room::connect`，
+  不经过 `CreateDispatch`，也不需要启动 Python sidecar。
+- **agent 连接地址**：同机直接用 `ws://127.0.0.1:7880`（无需 TLS/CA）；不要用 7443。
 - agent 音频轨发布后页面自动订阅播放；视频轨自动挂到主画面
 - agent 加入后以 `agent` 前缀或 AGENT kind 出现，页面显示“悦悦已入会”
 
@@ -282,8 +282,8 @@ cargo check -p main-app --all-targets
 - **HTTPS 证书错误**：CA 未安装；或 IP 变更后证书 SAN 不匹配，需重新签发。
 - **手机能打开页面但连不上媒体**：确认同网段，UDP 7882-7892 未被防火墙拦截
   （本机防火墙当前关闭；如启用需放行 TCP 7443/7880/7881/18080/18443 与 UDP 7882-7892）。
-- **agent 未入会**：call-agent 未启动或未以 `agent_name=yueyue` 注册；
-  `start` 的 `agent.warning` 会给出原因，真人音视频仍可用。
+- **agent 未入会**：看 main-app 日志的 `悦悦已进房` / `agent.warning`；不要启动
+  `call-agent` 来补位，它是早期独立历史版本，会和文字聊天变成两份上下文。
 - **401**：页面 API Key 未填 / 与 `E:\BN_agent\.secrets\api_key.txt` 不一致。
 - **main-app 启动即段错误**：`plugin-interface` 变更后旧插件 DLL 的 vtable 不兼容。
   执行 `cargo build -p <plugin>` 重建插件；`target/debug/hello_plugin.dll` 是无源码的

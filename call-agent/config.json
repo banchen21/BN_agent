@@ -12,7 +12,7 @@
     "endpointing_min_delay": 0.3,
     "endpointing_max_delay": 3.0,
     "vad_min_silence": 0.45,
-    "vad_prefix_padding": 0.4
+    "vad_prefix_padding": 0.7
   },
   "bargein": {
     "duck_gain": 0.45,
@@ -46,6 +46,32 @@
       "main_app_url": "http://127.0.0.1:18080",
       "api_key_file": "E:/BN_agent/.secrets/api_key.txt",
       "tool_name": "image_understand"
+    }
+  },
+  "attention": {
+    "enabled": true,
+    "mode": "hybrid",
+    "vocatives": ["悦悦", "月月", "月悦", "悦月", "小悦"],
+    "echo_window_secs": 6.0,
+    "echo_similarity": 0.72,
+    "echo_min_chars": 4,
+    "noise_floor_db": -46.0,
+    "media_min_secs": 7.0,
+    "media_min_chars": 20,
+    "ambient_ttl_secs": 300,
+    "ambient_notable_window_secs": 150,
+    "backchannel_enabled": true,
+    "recall_enabled": true,
+    "llm": {
+      "enabled": true,
+      "base_url": "http://127.0.0.1:3425/v1",
+      "model": "deepseek/deepseek-flash",
+      "reasoning_effort": "none",
+      "max_tokens": 4,
+      "timeout_ms": 8000,
+      "sync_timeout_ms": 2500,
+      "api_key_env": "ANTHROPIC_AUTH_TOKEN",
+      "claude_settings_path": "~/.claude/settings.json"
     }
   }
 }

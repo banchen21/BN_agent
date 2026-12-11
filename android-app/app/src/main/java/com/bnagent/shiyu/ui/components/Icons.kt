@@ -2,6 +2,7 @@ package com.bnagent.shiyu.ui.components
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CallEnd
@@ -10,7 +11,9 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
@@ -18,6 +21,8 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PhoneInTalk
@@ -29,6 +34,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -62,11 +68,16 @@ object ShiYuIcons {
     val Camera: ImageVector = Icons.Rounded.PhotoCamera
     val File: ImageVector = Icons.Rounded.Description
     val Download: ImageVector = Icons.Rounded.Download
+    /** 发送失败重发：顺时针箭头（重发中旋转）。 */
+    val Refresh: ImageVector = Icons.Rounded.Refresh
     val Close: ImageVector = Icons.Rounded.Close
     val Play: ImageVector = Icons.Rounded.PlayArrow
     val Check: ImageVector = Icons.Rounded.Check
     val Bell: ImageVector = Icons.Rounded.Notifications
     val BellOff: ImageVector = Icons.Rounded.NotificationsOff
+    /** 通知设置里的「震动」与「提示音」。 */
+    val Vibrate: ImageVector = Icons.Rounded.Vibration
+    val Music: ImageVector = Icons.Rounded.MusicNote
     val Message: ImageVector = Icons.Rounded.ChatBubble
     val Contacts: ImageVector = Icons.Rounded.Contacts
     val Me: ImageVector = Icons.Rounded.Person
@@ -77,4 +88,8 @@ object ShiYuIcons {
     val Flip: ImageVector = Icons.Rounded.FlipCameraAndroid
     val Lock: ImageVector = Icons.Rounded.Lock
     val Hangup: ImageVector = Icons.Rounded.CallEnd
+    /** 消息长按菜单：复制 / 回复 / 删除。 */
+    val Copy: ImageVector = Icons.Rounded.ContentCopy
+    val Reply: ImageVector = Icons.AutoMirrored.Rounded.Reply
+    val Delete: ImageVector = Icons.Rounded.Delete
 }

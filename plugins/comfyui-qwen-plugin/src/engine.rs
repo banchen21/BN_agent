@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-pub const BUNDLED_WORKFLOW_NAME: &str = "qwen_image_21.json";
-const BUNDLED_WORKFLOW: &str = include_str!("../workflows/qwen_image_21.json");
+/// 与 `E:\yueyue\tools\qwen_api_workflow.json` 同构：8 步 Turbo LoRA + 768 画布。
+pub const BUNDLED_WORKFLOW_NAME: &str = "qwen_image_21_8step_lora.json";
+const BUNDLED_WORKFLOW: &str = include_str!("../workflows/qwen_image_21_8step_lora.json");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -111,14 +112,10 @@ impl QwenEngine {
         if prompt.is_empty() {
             return Err("提示词不能为空".to_string());
         }
-        match mode {
-            Mode::Generate if !req.reference_images.is_empty() => {
-                return Err("文生图不接受输入图片；请使用 comfyui_edit_image".to_string());
-            }
-            Mode::Edit if req.reference_images.is_empty() => {
-                return Err("编辑需要至少一张参考图片".to_string());
-            }
-            _ => {}
+        // 生成与编辑都接受参考图：原 yueyue 流程里「生成」本来就带定妆/房间参考，
+        // 只有编辑必须至少有输入图。两者差别只在于 latent 来源（生成走空 latent）。
+        if mode == Mode::Edit && req.reference_images.is_empty() {
+            return Err("编辑需要至少一张参考图片".to_string());
         }
         if req.reference_images.len() as u32 > self.config.max_reference_images {
             return Err(format!(
@@ -488,7 +485,10 @@ mod tests {
     #[test]
     fn engine_builds_from_bundled_workflow() {
         let engine = QwenEngine::new(QwenConfig::default()).expect("engine");
-        assert!(engine.workflow_source().ends_with("qwen_image_21.json"));
+        // 默认走 8 步 Turbo LoRA，与原 yueyue 的 qwen_api_workflow.json 同构
+        assert!(engine
+            .workflow_source()
+            .ends_with("qwen_image_21_8step_lora.json"));
     }
 
     #[test]

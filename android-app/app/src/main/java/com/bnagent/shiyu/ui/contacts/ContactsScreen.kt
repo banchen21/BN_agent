@@ -235,7 +235,7 @@ private fun ContactRow(
         Avatar(
             name = contact.name,
             size = 46.dp,
-            model = StockMedia.drawableFor(contact.avatar),
+            model = StockMedia.conversationAvatarModel(contact.avatar),
             online = contact.online,
         )
         Spacer(Modifier.width(12.dp))

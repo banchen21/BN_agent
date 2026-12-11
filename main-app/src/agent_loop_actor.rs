@@ -730,6 +730,7 @@ impl AgentLoopRunner {
                 message: prompt,
                 peer_id: self.peer_id.clone(),
                 tools: tools.clone(),
+                tool_choice: None,
                 skip_store: true,
                 contexts,
                 jailbreak_index: None,
@@ -774,6 +775,7 @@ impl AgentLoopRunner {
                 &self.metrics_addr,
                 &round_tool_calls,
                 &tool_deny,
+                &self.peer_id,
             )
             .await;
             all_tool_calls.extend(round_tool_calls.clone());
@@ -784,6 +786,7 @@ impl AgentLoopRunner {
                     message: String::new(),
                     peer_id: self.peer_id.clone(),
                     tools: tools.clone(),
+                tool_choice: None,
                     skip_store: true,
                     contexts: vec![],
                     jailbreak_index: None,
@@ -1035,6 +1038,7 @@ async fn execute_tool_calls(
     metrics_addr: &Addr<MetricsActor>,
     tool_calls: &[ToolCall],
     deny: &[String],
+    peer_id: &str,
 ) -> Vec<String> {
     let timeout_secs = crate::tool_exec::tool_timeout_secs();
     let mut results = Vec::new();
@@ -1058,6 +1062,7 @@ async fn execute_tool_calls(
                     call.arguments.clone(),
                     &call.name,
                     timeout_secs,
+                    peer_id,
                 )
                 .await
             }

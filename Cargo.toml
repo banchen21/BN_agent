@@ -23,6 +23,10 @@ members = [
     "plugins/memory-plugin",
     "plugins/toy-control-plugin",
     "plugins/call-livekit-plugin",
+    "plugins/album-plugin",
+    "plugins/agent-device-plugin",
+    "plugins/agent-tools-plugin",
+    "plugins/jev-plugin",
 ]
 resolver = "2"
 

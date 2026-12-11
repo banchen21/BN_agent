@@ -67,6 +67,13 @@ if (-not (Test-Port 8190)) {
     Write-Host 'qwen 8190: started'
 } else { Write-Host 'qwen 8190: already listening' }
 
+# 5.5) 本地向量服务 8191（记忆海语义召回；挂了会自动降级为字面匹配）
+if (-not (Test-Port 8191)) {
+    Start-Process -FilePath 'E:\BN_agent\tools\start-embed.cmd' `
+        -WorkingDirectory 'E:\BN_agent\tools' -WindowStyle Hidden
+    Write-Host 'embed 8191: starting (模型加载约 3-5s)'
+} else { Write-Host 'embed 8191: already listening' }
+
 # 6) ComfyUI watchdog（脚本自身负责拉起 8188）
 $wd = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     $_.Name -eq 'powershell.exe' -and $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -match 'comfyui-watchdog\.ps1'
