@@ -74,8 +74,10 @@ import com.bnagent.shiyu.ui.components.ShiYuIcons
 import com.bnagent.shiyu.ui.theme.ShiYuCallColors
 import com.bnagent.shiyu.ui.theme.ShiYuType
 import io.livekit.android.renderer.SurfaceViewRenderer
+import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
 import io.livekit.android.room.track.VideoTrack
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 /**
@@ -138,6 +140,14 @@ fun VoiceCallScreen(
     LaunchedEffect(state.error) {
         state.error?.let { toast?.show("通话连接失败：$it") }
     }
+    // 悦悦没接：停一下让她那句话被看见（同时已落成聊天里的一条消息），再退回聊天页。
+    LaunchedEffect(state.declined) {
+        if (state.declined != null) {
+            delay(1_800)
+            callManager.dismissDeclined()
+            onEndToChat()
+        }
+    }
 
     Box(Modifier.fillMaxSize().background(ShiYuCallColors.background)) {
         Column(
@@ -160,7 +170,7 @@ fun VoiceCallScreen(
                     Avatar(
                         name = conversation?.name.orEmpty(),
                         size = 112.dp,
-                        model = conversation?.let { StockMedia.drawableFor(it.avatar) },
+                        model = conversation?.let { StockMedia.conversationAvatarModel(it.avatar) },
                         circle = true,
                         modifier = Modifier.shadow(
                             elevation = 18.dp,
@@ -179,6 +189,7 @@ fun VoiceCallScreen(
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = when {
+                        state.declined != null -> "未接通"
                         state.error != null -> "连接失败"
                         state.connected -> formatCallDuration(state.elapsedSeconds)
                         else -> "正在呼叫…"
@@ -231,6 +242,7 @@ fun VoiceCallScreen(
                         track = localTrack,
                         mirrored = true,
                         modifier = Modifier.fillMaxSize(),
+                        texture = true,
                     )
                 }
             }
@@ -443,10 +455,18 @@ fun VideoCallScreen(
     LaunchedEffect(state.error) {
         state.error?.let { toast?.show("通话连接失败：$it") }
     }
+    // 悦悦没接：提示一下再退回聊天页（她的话已经落成聊天里的一条消息）。
+    LaunchedEffect(state.declined) {
+        if (state.declined != null) {
+            delay(1_800)
+            callManager.dismissDeclined()
+            onEndToChat()
+        }
+    }
 
     var localLarge by remember { mutableStateOf(false) }
     var pipOffset by remember { mutableStateOf(Offset.Zero) }
-    val remoteDrawable = conversation?.let { StockMedia.drawableFor(it.avatar) }
+    val remoteDrawable = conversation?.let { StockMedia.conversationAvatarModel(it.avatar) }
     val meDrawable = StockMedia.avatarModel(me.avatar)
     val activeRoom = room
 
@@ -540,6 +560,7 @@ fun VideoCallScreen(
                 )
                 Text(
                     text = when {
+                        state.declined != null -> "未接通"
                         state.error != null -> "连接失败"
                         state.connected -> formatCallDuration(state.elapsedSeconds)
                         else -> "正在呼叫…"
@@ -561,8 +582,9 @@ fun VideoCallScreen(
         }
 
         // 小窗：默认本地画面；点击小窗即可交换大小屏；可拖动。
+        // 未接通（呼出中）不显示小窗：这时大屏已经是本地画面，再叠一个就成了两个小窗。
         val smallIsLocal = !localLarge
-        DraggablePip(
+        if (state.connected) DraggablePip(
             offset = pipOffset,
             onDrag = dragPip,
             onClick = { localLarge = !localLarge },
@@ -579,6 +601,7 @@ fun VideoCallScreen(
                         track = localTrack,
                         mirrored = state.cameraFlipped,
                         modifier = Modifier.fillMaxSize(),
+                        texture = true,
                     )
                 } else if (meDrawable != null) {
                     AsyncImage(
@@ -598,6 +621,7 @@ fun VideoCallScreen(
                         track = remoteTrack,
                         mirrored = false,
                         modifier = Modifier.fillMaxSize(),
+                        texture = true,
                     )
                 } else if (remoteDrawable != null) {
                     AsyncImage(
@@ -770,20 +794,53 @@ private fun LiveKitVideo(
     track: VideoTrack,
     mirrored: Boolean,
     modifier: Modifier = Modifier,
+    /**
+     * true = 用 TextureView 渲染。
+     * 小窗必须用它：SurfaceView 是「在窗口上挖洞」的独立图层，
+     * 放在圆角 + 阴影 + 缩放的 Box 里既不会被正确裁剪，镜像（scaleX = -1）也不生效，
+     * 还会额外占一层合成，视频通话页掉帧主要来自这里。
+     * 全屏那一屏仍然用 SurfaceView（更省电、更稳）。
+     */
+    texture: Boolean = false,
 ) {
     val context = LocalContext.current
-    val renderer = remember { SurfaceViewRenderer(context) }
+    val renderer = remember(room, texture) {
+        if (texture) {
+            TextureViewRenderer(context).apply { setMirror(mirrored) }
+        } else {
+            SurfaceViewRenderer(context)
+        }
+    }
     DisposableEffect(room, renderer) {
-        runCatching { room.initVideoRenderer(renderer) }
-        onDispose { runCatching { renderer.release() } }
+        runCatching {
+            when (renderer) {
+                is TextureViewRenderer -> room.initVideoRenderer(renderer)
+                is SurfaceViewRenderer -> room.initVideoRenderer(renderer)
+            }
+        }
+        onDispose {
+            runCatching {
+                when (renderer) {
+                    is TextureViewRenderer -> renderer.release()
+                    is SurfaceViewRenderer -> renderer.release()
+                }
+            }
+        }
     }
     DisposableEffect(track, renderer) {
         runCatching { track.addRenderer(renderer) }
         onDispose { runCatching { track.removeRenderer(renderer) } }
     }
+    LaunchedEffect(renderer, mirrored) {
+        (renderer as? TextureViewRenderer)?.setMirror(mirrored)
+    }
     AndroidView(
         factory = { renderer },
-        modifier = modifier.graphicsLayer { scaleX = if (mirrored) -1f else 1f },
+        modifier = if (renderer is TextureViewRenderer) {
+            modifier
+        } else {
+            modifier.graphicsLayer { scaleX = if (mirrored) -1f else 1f }
+        },
     )
 }
 

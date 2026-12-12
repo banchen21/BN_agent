@@ -4,7 +4,7 @@
 //! - ASR: input_audio → text
 //! - TTS: text → audio via audio modality
 //!
-//! Registers tools: `asr_transcribe`, `tts_synthesize`
+//! Registers tools: `asr_transcribe`, `tts_synthesize`, `send_voice`
 
 use plugin_interface::*;
 use std::sync::Arc;
@@ -95,6 +95,12 @@ impl Plugin for AsrTtsPlugin {
                 tts_voice_desc: self.tts_voice_desc.clone(),
             }));
             ctx.logger.info("registered tool: tts_synthesize");
+
+            r.register(Arc::new(SendVoiceTool {
+                client: self.client.clone(),
+                tts_url: local_tts_url(),
+            }));
+            ctx.logger.info("registered tool: send_voice");
 
             r.register(Arc::new(AsrTool {
                 client: self.client.clone(),
@@ -732,6 +738,153 @@ impl ToolExecutor for TtsTool {
     }
 }
 
+// ─── 语音下行（send_voice）────────────────────────────────────────
+
+/// 本机语音服务（yueyue，默认 8877/api/tts）：`POST {"text": "..."}` → WAV 字节。
+///
+/// 和 main-app 的 `voice_api` 指向同一服务，声音与通话里的一致。
+/// 插件是独立 DLL，读不到 main-app 的环境封装，这里自己读。
+fn local_tts_url() -> String {
+    std::env::var("AGENT_VOICE_TTS_URL")
+        .or_else(|_| std::env::var("VOICE_TTS_URL"))
+        .unwrap_or_else(|_| "http://127.0.0.1:8877/api/tts".into())
+}
+
+/// 从 WAV 头算时长（秒）。解析失败返回 None，由调用方兜底。
+fn wav_duration_secs(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut byte_rate = 0u32;
+    let mut data_len = 0u32;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body_start = pos + 8;
+        if id == b"fmt " && size >= 12 && body_start + 12 <= bytes.len() {
+            byte_rate =
+                u32::from_le_bytes(bytes[body_start + 8..body_start + 12].try_into().ok()?);
+        } else if id == b"data" {
+            data_len = size.min(bytes.len().saturating_sub(body_start)) as u32;
+            break;
+        }
+        pos = body_start + size + (size & 1);
+    }
+    if byte_rate == 0 {
+        return None;
+    }
+    Some(data_len as f64 / byte_rate as f64)
+}
+
+/// 让 Agent 用自己的声音发一条语音（手机端）。
+///
+/// 工具只负责合成并把 WAV 放进 metadata；真正投递由 pipeline 发
+/// `assistant.voice` 事件、ChatOutbox 入队、手机轮询取走。
+/// 非 `android:` 会话没有这条下行通道，直接报错，免得模型以为发了。
+struct SendVoiceTool {
+    client: reqwest::Client,
+    tts_url: String,
+}
+
+impl SendVoiceTool {
+    fn synthesize(&self, text: &str) -> Result<Vec<u8>, String> {
+        let url = self.tts_url.clone();
+        let c = self.client.clone();
+        let body = serde_json::json!({ "text": text });
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio");
+            rt.block_on(async {
+                let resp = c
+                    .post(&url)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| format!("语音服务请求失败: {e}"))?;
+                let status = resp.status();
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| format!("读取语音响应失败: {e}"))?
+                    .to_vec();
+                if !status.is_success() {
+                    return Err(format!(
+                        "语音服务 {}: {}",
+                        status,
+                        String::from_utf8_lossy(&bytes[..bytes.len().min(300)])
+                    ));
+                }
+                Ok(bytes)
+            })
+        })
+        .join()
+        .map_err(|_| "语音合成线程崩溃".to_string())?
+    }
+}
+
+impl ToolExecutor for SendVoiceTool {
+    fn def(&self) -> &ToolDef {
+        static DEF: std::sync::LazyLock<ToolDef> = std::sync::LazyLock::new(|| ToolDef {
+            name: "send_voice".into(),
+            description: "用你自己的声音给对方发一条语音消息（手机端专用）。\
+                          text 就是你要说的那句话，口语、短，一到两句。\
+                          发完就不要再把同样的话用文字重复一遍。"
+                .into(),
+            internal: false,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "要说的话（口语，一到两句）"}
+                },
+                "required": ["text"]
+            }),
+        });
+        &DEF
+    }
+
+    fn execute(&self, _args: &serde_json::Value) -> ToolResult {
+        // 没有对话上下文就不知道发给谁；pipeline 始终走 execute_with_ctx。
+        ToolResult::err("send_voice 需要对话上下文")
+    }
+
+    fn execute_with_ctx(&self, args: &serde_json::Value, ctx: &ToolContext) -> ToolResult {
+        let Some(peer) = ctx.peer() else {
+            return ToolResult::err("send_voice 需要对话上下文");
+        };
+        if !peer.starts_with("android:") {
+            return ToolResult::err("send_voice 只支持手机端（android:）会话");
+        }
+        let text = match args.get("text").and_then(|v| v.as_str()).map(str::trim) {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => return ToolResult::err("missing: text"),
+        };
+
+        let audio = match self.synthesize(&text) {
+            Ok(a) => a,
+            Err(e) => return ToolResult::err(&e),
+        };
+        if audio.len() < 12 || &audio[0..4] != b"RIFF" {
+            return ToolResult::err("语音服务返回的不是 WAV");
+        }
+        let duration = wav_duration_secs(&audio)
+            .map(|s| s.ceil() as u32)
+            .unwrap_or(1)
+            .max(1);
+        ToolResult::ok_with_metadata(
+            &format!("语音已发出（{duration} 秒）。不要再把这句话用文字重复一遍。"),
+            serde_json::json!({
+                "audio_base64": base64_encode(&audio),
+                "mime_type": "audio/wav",
+                "duration_secs": duration,
+                "transcript": text,
+            }),
+        )
+    }
+}
+
 // ─── base64 ───────────────────────────────────────────────────────
 
 fn base64_encode(data: &[u8]) -> String {
@@ -824,6 +977,82 @@ mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
         format!("http://{}", addr)
+    }
+
+    fn pcm_wav(byte_rate: u32, data_len: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVE");
+        b.extend_from_slice(b"fmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&16000u32.to_le_bytes()); // sample rate
+        b.extend_from_slice(&byte_rate.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.extend(std::iter::repeat(0u8).take(data_len as usize));
+        b
+    }
+
+    #[test]
+    fn wav_duration_secs_reads_pcm_header() {
+        // 16000 Hz * 2 bytes = 32000 B/s；32000 字节 = 1 秒
+        let wav = pcm_wav(32000, 32000);
+        assert_eq!(wav_duration_secs(&wav), Some(1.0));
+        assert_eq!(wav_duration_secs(b"not a wav"), None);
+    }
+
+    #[test]
+    fn send_voice_rejects_non_android_peer_before_network() {
+        let tool = SendVoiceTool {
+            client: reqwest::Client::new(),
+            tts_url: "http://127.0.0.1:1/api/tts".into(), // 不该被访问
+        };
+        let r = tool.execute_with_ctx(
+            &serde_json::json!({"text": "在干嘛"}),
+            &ToolContext::new("telegram:42"),
+        );
+        assert!(!r.success);
+        assert!(r.error.unwrap_or_default().contains("android"));
+    }
+
+    #[test]
+    fn send_voice_returns_wav_metadata_for_android_peer() {
+        let wav = pcm_wav(32000, 64000); // 2 秒
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buffer = [0_u8; 8192];
+            let _ = stream.read(&mut buffer);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                wav.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&wav);
+        });
+
+        let tool = SendVoiceTool {
+            client: reqwest::Client::new(),
+            tts_url: format!("http://{}/api/tts", addr),
+        };
+        let r = tool.execute_with_ctx(
+            &serde_json::json!({"text": "该吃药啦"}),
+            &ToolContext::new("android:yueyue"),
+        );
+        assert!(r.success, "{:?}", r.error);
+        let meta = r.metadata.unwrap();
+        assert_eq!(meta["mime_type"], "audio/wav");
+        assert_eq!(meta["duration_secs"], 2);
+        assert_eq!(meta["transcript"], "该吃药啦");
+        assert!(meta["audio_base64"].as_str().unwrap().len() > 100);
     }
 }
 

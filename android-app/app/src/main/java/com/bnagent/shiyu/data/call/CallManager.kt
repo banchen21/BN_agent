@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -35,7 +36,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 与页面解耦：通话页只是它的一个观察者，最小化（离开通话页）不会中断通话；
  * 静音 / 免提 / 摄像头 / 计时都保存在这里，重新进入通话页直接续上。
  *
- * - `POST /api/call/start` 建房并取 token，后端派发 yueyue agent；
+ * - `POST /api/call/start` 建房并取 token，后端内置 yueyue agent 直接进房；
  * - 连接 `ws://host:7880`（LAN 明文，避开 Caddy 自签证书），发布麦克风；
  *   视频通话额外发布摄像头，Agent 通过 LiveKit 视频轨做人脸/画面理解；
  * - 挂断时断开房间并 `POST /api/call/end` 删除房间。
@@ -126,13 +127,23 @@ class CallManager(
                 val call = invite
                     ?: repository.startCall(conversationId, if (video) "video" else "audio")
                 session = call
+                // 悦悦自己决定不接：不连 LiveKit（token 为空），落一条「未接通」记录 +
+                // 她的解释，UI 提示一下再退回聊天页。
+                if (!call.answered) {
+                    handleDeclined(conversationId, effectiveVideo, call)
+                    return@launch
+                }
                 val room = LiveKit.create(application)
                 _room.value = room
                 observeRoom(room)
                 room.connect(call.localWsUrl, call.token)
                 room.localParticipant.setMicrophoneEnabled(true)
                 if (effectiveVideo) {
-                    room.localParticipant.setCameraEnabled(true)
+                    // 打开摄像头是重操作（启动采集 + 建编码器），放到 IO 线程上，
+                    // 否则接通那一拍主线程会被占住，通话页会明显卡一下。
+                    withContext(Dispatchers.IO) {
+                        runCatching { room.localParticipant.setCameraEnabled(true) }
+                    }
                     updateState { it.copy(cameraEnabled = true) }
                     refreshLocalVideoTrack()
                 }
@@ -150,8 +161,51 @@ class CallManager(
         }
     }
 
-    fun toggleMute() {
-        val next = !_uiState.value.muted
+    /**
+     * 悦悦拒接这通电话。
+     *
+     * 服务端已经把她没接的房间删掉了，这边不需要再连 LiveKit、也不用调 end：
+     * 只落一条「未接通」记录；她要是留了一句话，就再落一条她的消息。
+     * 状态里留下 [CallUiState.declined] 供通话页提示，1.8s 后由页面退回聊天。
+     *
+     * 服务端不给话时（比如刚被拒又在冷却窗里重拨，手机已静音，或决策模型挂了）
+     * 这里**不补任何写死的句子**：未接通就是未接通，客户端没有第二套台词。
+     */
+    private suspend fun handleDeclined(
+        conversationId: String,
+        video: Boolean,
+        call: CallSession,
+    ) {
+        session = null
+        val reply = call.declineReply.trim()
+        updateState {
+            CallUiState(conversationId = conversationId, video = video, declined = reply)
+        }
+        appendDeclinedRecord(conversationId, video)
+        if (reply.isNotEmpty()) {
+            _events.tryEmit("悦悦：$reply")
+            runCatching { repository.appendAgentNotice(conversationId, reply) }
+        }
+    }
+
+    /** 未接通记录（durationSeconds = 0 → 气泡显示「语音通话：未接通」）。 */
+    private suspend fun appendDeclinedRecord(conversationId: String, video: Boolean) {
+        runCatching {
+            repository.appendCallRecord(
+                conversationId = conversationId,
+                video = video,
+                durationSeconds = 0,
+                mine = true,
+            )
+        }
+    }
+
+    /** 通话页提示完拒接原因后清掉状态，避免下次进来又看到。 */
+    fun dismissDeclined() {
+        if (_uiState.value.declined != null) updateState { CallUiState() }
+    }
+
+    fun toggleMute() {        val next = !_uiState.value.muted
         updateState { it.copy(muted = next) }
         scope.launch {
             runCatching {
@@ -277,10 +331,16 @@ class CallManager(
         roomEventsJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
-        _room.value?.let { room -> runCatching { room.disconnect() } }
+        val room = _room.value
         _room.value = null
         _localVideoTrack.value = null
         _remoteVideoTrack.value = null
+        // Room.disconnect() 是同步阻塞调用（关 PeerConnection、停摄像头、释放 EGL），
+        // 之前是在挂断按钮的点击回调里直接跑，主线程被占住几百毫秒 —— 就是「挂断必卡一下」。
+        // 状态已经先清空，界面立刻能切走，真正的拆除放到后台线程。
+        if (room != null) {
+            scope.launch(Dispatchers.IO) { runCatching { room.disconnect() } }
+        }
     }
 
     /**
@@ -347,6 +407,8 @@ class CallManager(
         val cameraFlipped: Boolean = false,
         val cameraEnabled: Boolean = false,
         val error: String? = null,
+        /** 非空 = 悦悦没接，值是她说的话（通话页据此提示后自动退回聊天）。 */
+        val declined: String? = null,
     ) {
         /** 通话是否在进行（含接通前）；最小化后的悬浮条据此显示。 */
         val isActive: Boolean get() = connecting || connected

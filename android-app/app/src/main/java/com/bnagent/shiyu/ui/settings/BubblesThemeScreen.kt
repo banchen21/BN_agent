@@ -27,6 +27,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,7 +40,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.bnagent.shiyu.data.LocalAppContainer
 import com.bnagent.shiyu.data.StockMedia
+import com.bnagent.shiyu.domain.model.UserProfile
 import com.bnagent.shiyu.ui.components.Avatar
 import com.bnagent.shiyu.ui.components.LocalToast
 import com.bnagent.shiyu.ui.components.SegmentOption
@@ -69,6 +73,10 @@ fun BubblesThemeScreen(
     val colors = ShiYuTheme.colors
     val settings = ShiYuTheme.settings
     val controller = ShiYuTheme.controller
+    // 预览里的我方头像/昵称跟随「我」页资料，别让预览和实际聊天两张皮。
+    val container = LocalAppContainer.current
+    val profile by container.conversationRepository.profile
+        .collectAsStateWithLifecycle(initialValue = UserProfile())
 
     Column(Modifier.fillMaxSize().background(colors.bg)) {
         SmallTitleBar(
@@ -85,7 +93,10 @@ fun BubblesThemeScreen(
                 .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            ThemePreviewCard()
+            ThemePreviewCard(
+                myAvatar = profile.avatar,
+                myName = profile.name,
+            )
 
             ThemeSection(title = "我的气泡配色") {
                 PaletteGrid(
@@ -138,7 +149,10 @@ private fun ThemeSection(
 // ─── 实时预览 ───────────────────────────────────────────────────────
 
 @Composable
-private fun ThemePreviewCard() {
+private fun ThemePreviewCard(
+    myAvatar: String,
+    myName: String,
+) {
     val colors = ShiYuTheme.colors
     val cardShape = RoundedCornerShape(22.dp)
     Column(
@@ -168,7 +182,12 @@ private fun ThemePreviewCard() {
                 Spacer(Modifier.height(10.dp))
                 PreviewMessageRow(isMine = false, text = "这个圆角是不是有点方？")
                 Spacer(Modifier.height(10.dp))
-                PreviewMessageRow(isMine = true, text = "我调了两版，你看看手感")
+                PreviewMessageRow(
+                    isMine = true,
+                    text = "我调了两版，你看看手感",
+                    myAvatar = myAvatar,
+                    myName = myName,
+                )
                 Spacer(Modifier.height(10.dp))
                 PreviewMessageRow(isMine = false, text = "第二版好看，就它吧")
             }
@@ -209,8 +228,11 @@ private fun PreviewDateChip() {
 private fun PreviewMessageRow(
     isMine: Boolean,
     text: String,
+    myAvatar: String = StockMedia.AVATAR_ME,
+    myName: String = "苏雨",
 ) {
     val colors = ShiYuTheme.colors
+    val myAvatarModel = remember(myAvatar) { StockMedia.avatarModel(myAvatar) }
     val dimens = ShiYuTheme.dimens
     val bubbleShape = ShiYuTheme.bubbleShape(isMine)
     Row(
@@ -244,9 +266,9 @@ private fun PreviewMessageRow(
         if (isMine) {
             Spacer(Modifier.width(8.dp))
             Avatar(
-                name = "苏雨",
+                name = myName,
                 size = 26.dp,
-                model = StockMedia.drawableFor(StockMedia.AVATAR_ME),
+                model = myAvatarModel,
             )
         }
     }

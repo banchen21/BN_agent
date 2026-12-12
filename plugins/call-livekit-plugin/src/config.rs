@@ -17,6 +17,46 @@ pub const DEFAULT_SIGNALING_URL: &str = "ws://127.0.0.1:7880";
 pub const DEFAULT_ASR_URL: &str = "http://127.0.0.1:8877/api/asr";
 pub const DEFAULT_TTS_URL: &str = "http://127.0.0.1:8877/api/tts";
 pub const DEFAULT_BACKEND_URL: &str = "http://127.0.0.1:18080";
+/// 免打扰默认不设：用户没在 WebUI 里明确填时段，就不该替他拒接。
+pub const DEFAULT_QUIET_HOURS: &str = "";
+
+/// 接听策略：谁来决定这通电话接不接。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnswerPolicy {
+    /// 永远接（老行为，规则也不生效）。
+    Auto,
+    /// 只按硬规则（通话中 / 免打扰），不问模型。
+    Rules,
+    /// 只问模型。
+    Llm,
+    /// 先规则、再模型（默认）。
+    Hybrid,
+}
+
+impl AnswerPolicy {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => AnswerPolicy::Auto,
+            "rules" => AnswerPolicy::Rules,
+            "llm" => AnswerPolicy::Llm,
+            _ => AnswerPolicy::Hybrid,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AnswerPolicy::Auto => "auto",
+            AnswerPolicy::Rules => "rules",
+            AnswerPolicy::Llm => "llm",
+            AnswerPolicy::Hybrid => "hybrid",
+        }
+    }
+
+    /// 是否需要问模型。
+    pub fn uses_llm(&self) -> bool {
+        matches!(self, AnswerPolicy::Llm | AnswerPolicy::Hybrid)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallConfig {
@@ -49,6 +89,50 @@ pub struct CallConfig {
     pub backend_url: String,
     /// 主后端的 API_KEY（为空则不带鉴权头）。
     pub backend_api_key: String,
+    /// 接听策略（谁决定接不接）。
+    pub answer_policy: AnswerPolicy,
+    /// 免打扰时段 `HH:MM-HH:MM`（支持跨零点；空字符串表示不设）。
+    pub quiet_hours: String,
+    /// 免打扰时段是否仍接语音（默认接，只拒视频）。
+    pub quiet_audio_allowed: bool,
+    /// 免打扰时段是否接视频（默认不接）。
+    pub quiet_video_allowed: bool,
+    /// 被拒接后的冷却窗（秒）：同一个人在这个窗内用同一种方式再拨，就当手机静音了，
+    /// 只响不接、也不再回话；0 = 每次照常问她。
+    pub redial_cooldown_secs: u64,
+    /// 等模型决策的超时毫秒数；超时按接听处理。
+    pub answer_timeout_ms: u64,
+    /// 决策用哪个模型（空 = 跟主后端同一个 LLM_MODEL）。
+    /// 决策要求「快」，主模型是推理模型时最好单独指定一个 flash/小模型。
+    pub answer_model: String,
+    /// 「响铃」最小时长（模拟她拿起手机），毫秒。
+    pub ring_min_ms: u64,
+    /// 「响铃」最大时长，毫秒。
+    pub ring_max_ms: u64,
+    /// 折算免打扰时段用的 UTC 偏移（默认东八区）。
+    pub utc_offset_hours: i32,
+    /// 悦悦主动打过去时，等对方接听的秒数；超时就自己挂掉，免得房间一直挂着。
+    pub outgoing_ring_secs: u64,
+    /// 声音气息层总开关（TTS 干声 → 带喘的贴耳质感，见 `breath.rs`）。
+    pub voice_fx_enabled: bool,
+    /// 气声混入比 0..1（0.25~0.35 有呼吸感，0.5+ 开始糊字）。
+    pub voice_air: f32,
+    /// 微合唱湿声比 0..0.8（削 TTS 硬边）。
+    pub voice_chorus: f32,
+    /// 小房间混响湿声比 0..0.8。
+    pub voice_reverb: f32,
+    /// 呼吸起伏频率 Hz。
+    pub voice_flutter_hz: f32,
+    /// 呼吸起伏深度 0..0.9。
+    pub voice_flutter_depth: f32,
+    /// 气息层输出增益 dB。
+    pub voice_gain_db: f32,
+    /// 句尾气息片段 wav 路径（48k 单声道最佳，其它采样率自动重采样；留空=不插）。
+    pub voice_moan_clip: String,
+    /// 气息片段音量（1.0 原样）。
+    pub voice_moan_gain: f32,
+    /// 每句话尾巴插片的概率 0..1（0=不插，1=每句都插）。
+    pub voice_moan_prob: f32,
 }
 
 impl Default for CallConfig {
@@ -74,6 +158,27 @@ impl Default for CallConfig {
             tts_url: DEFAULT_TTS_URL.to_string(),
             backend_url: DEFAULT_BACKEND_URL.to_string(),
             backend_api_key: String::new(),
+            answer_policy: AnswerPolicy::Hybrid,
+            quiet_hours: DEFAULT_QUIET_HOURS.to_string(),
+            quiet_audio_allowed: true,
+            quiet_video_allowed: false,
+            redial_cooldown_secs: 180,
+            answer_timeout_ms: 2500,
+            answer_model: String::new(),
+            ring_min_ms: 300,
+            ring_max_ms: 1200,
+            utc_offset_hours: 8,
+            outgoing_ring_secs: 45,
+            voice_fx_enabled: true,
+            voice_air: 0.30,
+            voice_chorus: 0.22,
+            voice_reverb: 0.10,
+            voice_flutter_hz: 0.85,
+            voice_flutter_depth: 0.14,
+            voice_gain_db: -1.0,
+            voice_moan_clip: String::new(),
+            voice_moan_gain: 1.0,
+            voice_moan_prob: 0.35,
         }
     }
 }
@@ -91,6 +196,17 @@ fn string_field(value: &Value, name: &str) -> Option<String> {
         .and_then(Value::as_str)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn f32_field(value: &Value, name: &str) -> Option<f32> {
+    value.get(name).and_then(Value::as_f64).map(|v| v as f32)
+}
+
+fn read_f32(value: &Value, name: &str, env: &str, default: f32) -> f32 {
+    env_nonempty(env)
+        .and_then(|v| v.parse::<f32>().ok())
+        .or_else(|| f32_field(value, name))
+        .unwrap_or(default)
 }
 
 fn u64_field(value: &Value, name: &str) -> Option<u64> {
@@ -228,6 +344,67 @@ impl CallConfig {
             .or_else(|| env_nonempty("BN_BACKEND_API_KEY"))
             .unwrap_or_default();
 
+        config.answer_policy = AnswerPolicy::parse(
+            &string_field(value, "answer_policy")
+                .or_else(|| env_nonempty("CALL_ANSWER_POLICY"))
+                .unwrap_or_else(|| "hybrid".to_string()),
+        );
+        config.quiet_hours = string_field(value, "quiet_hours")
+            .or_else(|| env_nonempty("CALL_QUIET_HOURS"))
+            .unwrap_or_else(|| DEFAULT_QUIET_HOURS.to_string());
+        config.quiet_audio_allowed = bool_or(
+            value,
+            "quiet_audio_allowed",
+            "CALL_QUIET_AUDIO_ALLOWED",
+            true,
+        );
+        config.quiet_video_allowed = bool_or(
+            value,
+            "quiet_video_allowed",
+            "CALL_QUIET_VIDEO_ALLOWED",
+            false,
+        );
+        config.redial_cooldown_secs = u64_field(value, "redial_cooldown_secs")
+            .unwrap_or(180)
+            .clamp(0, 3600);
+        config.answer_timeout_ms = u64_field(value, "answer_timeout_ms")
+            .unwrap_or(2500)
+            .clamp(200, 15_000);
+        config.answer_model = string_field(value, "answer_model")
+            .or_else(|| env_nonempty("CALL_ANSWER_MODEL"))
+            .unwrap_or_default();
+        config.ring_min_ms = u64_field(value, "ring_min_ms")
+            .unwrap_or(300)
+            .clamp(0, 10_000);
+        config.ring_max_ms = u64_field(value, "ring_max_ms")
+            .unwrap_or(1200)
+            .clamp(config.ring_min_ms, 10_000);
+        config.utc_offset_hours = value
+            .get("utc_offset_hours")
+            .and_then(Value::as_i64)
+            .map(|v| v.clamp(-12, 14) as i32)
+            .unwrap_or(8);
+        config.outgoing_ring_secs = u64_field(value, "outgoing_ring_secs")
+            .unwrap_or(45)
+            .clamp(5, 180);
+        config.voice_fx_enabled = bool_or(value, "voice_fx_enabled", "CALL_VOICE_FX", true);
+        config.voice_air = read_f32(value, "voice_air", "CALL_VOICE_AIR", 0.30).clamp(0.0, 1.0);
+        config.voice_chorus =
+            read_f32(value, "voice_chorus", "CALL_VOICE_CHORUS", 0.22).clamp(0.0, 0.8);
+        config.voice_reverb =
+            read_f32(value, "voice_reverb", "CALL_VOICE_REVERB", 0.10).clamp(0.0, 0.8);
+        config.voice_flutter_hz =
+            read_f32(value, "voice_flutter_hz", "CALL_VOICE_FLUTTER_HZ", 0.85).clamp(0.1, 8.0);
+        config.voice_flutter_depth =
+            read_f32(value, "voice_flutter_depth", "CALL_VOICE_FLUTTER_DEPTH", 0.14).clamp(0.0, 0.9);
+        config.voice_gain_db =
+            read_f32(value, "voice_gain_db", "CALL_VOICE_GAIN_DB", -1.0).clamp(-24.0, 12.0);
+        config.voice_moan_clip = read_or(value, "voice_moan_clip", "CALL_VOICE_MOAN_CLIP", "");
+        config.voice_moan_gain =
+            read_f32(value, "voice_moan_gain", "CALL_VOICE_MOAN_GAIN", 1.0).clamp(0.0, 3.0);
+        config.voice_moan_prob =
+            read_f32(value, "voice_moan_prob", "CALL_VOICE_MOAN_PROB", 0.35).clamp(0.0, 1.0);
+
         config
     }
 
@@ -307,6 +484,11 @@ mod tests {
             schema["fields"]["room_prefix"]["default"]
         );
         assert_eq!(config.default_media_type, "audio");
+        assert_eq!(
+            config.quiet_hours,
+            schema["fields"]["quiet_hours"]["default"]
+        );
+        assert_eq!(config.quiet_hours, "", "默认不该开免打扰");
         assert_eq!(config.empty_timeout_secs, 300);
         assert_eq!(config.token_ttl_secs, 3600);
         assert!(!config.credentials_ok());

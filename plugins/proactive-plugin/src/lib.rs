@@ -24,11 +24,13 @@
 
 use chrono::{Datelike, Timelike};
 use plugin_interface::*;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ── 模式 ─────────────────────────────────────────────────────────────────────
 
@@ -136,7 +138,7 @@ impl TimeWindow {
 
 // ── 定时任务 ─────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum ScheduleKind {
     /// 触发一次后丢弃。
     Once,
@@ -144,26 +146,55 @@ enum ScheduleKind {
     Recurring(Duration),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ScheduledTask {
+    #[serde(default)]
+    id: u64,
     kind: ScheduleKind,
-    send_at: Instant,
+    /// 到期的绝对时间（Unix 毫秒）。存绝对时间而不是 `Instant`，重启后才能恢复。
+    send_at: u64,
     /// LLM 给未来的自己留的备注（可选）。
     note: Option<String>,
+    /// 真正被 Pipeline 接收后才算成功；失败重试次数。
+    #[serde(default)]
+    attempts: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PeerActivity {
     source: String,
     chat_id: String,
-    last_user_at: Option<Instant>,
-    last_assistant_at: Option<Instant>,
-    last_autonomous_at: Option<Instant>,
-    next_autonomous_at: Option<Instant>,
+    last_user_at: Option<u64>,
+    last_assistant_at: Option<u64>,
+    last_autonomous_at: Option<u64>,
+    /// 最近一次「主动开口」的时间。scheduled 和 autonomous 都算，
+    /// 避免一条定时消息刚发完，自主主动马上又追一条。
+    last_proactive_at: Option<u64>,
+    next_autonomous_at: Option<u64>,
     unanswered_autonomous_count: u32,
     autonomous_day: i32,
     autonomous_count_today: u64,
     user_message_count: u64,
+    /// 最近几条 assistant 文本（含主动消息），给生成层做「别复读」用。
+    recent_assistant: Vec<String>,
+}
+
+/// 一次已经发出、但还没拿到 Pipeline 结果确认的机会。
+///
+/// 关键点：每日次数、退避、`last_proactive_at` 都等 `proactive.result` 回来后才提交。
+/// 否则模型返回 `[NO_PROACTIVE]` 或生成失败时，额度会被白白吃掉。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingAttempt {
+    trigger_id: String,
+    peer_id: String,
+    source: String,
+    chat_id: String,
+    reason: String,
+    started_at: u64,
+    /// scheduled 任务在触发时从 `scheduled` 移到这里；只有真正送达才删除，
+    /// 跳过/失败时会重新排队。
+    #[serde(default)]
+    tasks: Vec<ScheduledTask>,
 }
 
 impl PeerActivity {
@@ -174,15 +205,30 @@ impl PeerActivity {
             last_user_at: None,
             last_assistant_at: None,
             last_autonomous_at: None,
+            last_proactive_at: None,
             next_autonomous_at: None,
             unanswered_autonomous_count: 0,
             autonomous_day: current_day_key(),
             autonomous_count_today: 0,
             user_message_count: 0,
+            recent_assistant: Vec::new(),
         }
     }
 
-    fn last_interaction_at(&self) -> Option<Instant> {
+    /// 记一条 assistant 文本。截断到 80 字，只留最近 [`RECENT_ASSISTANT_LIMIT`] 条。
+    fn remember_assistant(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let snippet: String = text.chars().take(80).collect();
+        self.recent_assistant.push(snippet);
+        if self.recent_assistant.len() > RECENT_ASSISTANT_LIMIT {
+            self.recent_assistant.remove(0);
+        }
+    }
+
+    fn last_interaction_at(&self) -> Option<u64> {
         match (self.last_user_at, self.last_assistant_at) {
             (Some(user_at), Some(assistant_at)) => Some(user_at.max(assistant_at)),
             (Some(user_at), None) => Some(user_at),
@@ -202,11 +248,41 @@ impl PeerActivity {
 
 // ── 共享状态 ─────────────────────────────────────────────────────────────────
 
+/// 生成主动消息时回看的最近 assistant 条数。
+const RECENT_ASSISTANT_LIMIT: usize = 3;
+/// Pipeline 生成一次主动消息通常几秒；超过这个时间没有结果就视为失败，避免永久卡住。
+const PENDING_RESULT_TIMEOUT_MS: u64 = 180_000;
+/// 到期任务生成失败后的重试间隔。
+const TASK_RETRY_DELAY_MS: u64 = 60_000;
+/// 同一任务最多尝试几次，避免坏提示或配置错误无限重试。
+const TASK_MAX_ATTEMPTS: u32 = 5;
+/// 自主主动被模型跳过或生成失败后的短冷却，避免下一 tick 立刻重问。
+const AUTONOMOUS_RETRY_DELAY_MS: u64 = 60_000;
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct PersistedState {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    scheduled: HashMap<String, Vec<ScheduledTask>>,
+    #[serde(default)]
+    peers: HashMap<String, PeerActivity>,
+    #[serde(default)]
+    pending_attempts: HashMap<String, PendingAttempt>,
+    #[serde(default)]
+    next_task_id: u64,
+}
+
 struct SharedState {
     /// 每会话的已安排任务。
     scheduled: HashMap<String, Vec<ScheduledTask>>,
     /// 每会话最近互动状态，key 为 peer_id。
     peers: HashMap<String, PeerActivity>,
+    /// 已发出、等待 Pipeline 确认结果的主动机会。
+    pending_attempts: HashMap<String, PendingAttempt>,
+    /// 状态落盘路径；为空表示只保存在内存里。
+    state_path: Option<PathBuf>,
+    next_task_id: u64,
     event_bus: Option<Addr<EventBus>>,
     logger: Option<PluginLogger>,
     mode: ProactiveMode,
@@ -240,6 +316,107 @@ impl SharedState {
             l.info(msg);
         }
     }
+
+    fn persist(&self) {
+        let Some(path) = self.state_path.as_ref() else {
+            return;
+        };
+        let snapshot = PersistedState {
+            version: 1,
+            scheduled: self.scheduled.clone(),
+            peers: self.peers.clone(),
+            pending_attempts: self.pending_attempts.clone(),
+            next_task_id: self.next_task_id,
+        };
+        let Ok(text) = serde_json::to_string_pretty(&snapshot) else {
+            return;
+        };
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, text) {
+            self.log(format!("persist state failed: {e}"));
+            return;
+        }
+        // Windows 上 rename 不保证覆盖已存在目标；失败时退回一次显式替换。
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(path);
+            if let Err(e2) = std::fs::rename(&tmp, path) {
+                self.log(format!("rename state failed: {e}; {e2}"));
+            }
+        }
+    }
+
+    fn load_persisted(&mut self) {
+        let Some(path) = self.state_path.clone() else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.log(format!("read state {:?} failed: {e}", path));
+                return;
+            }
+        };
+        let snapshot: PersistedState = match serde_json::from_str(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                self.log(format!("parse state {:?} failed: {e}", path));
+                return;
+            }
+        };
+
+        self.scheduled = snapshot.scheduled;
+        self.peers = snapshot.peers;
+        self.next_task_id = snapshot.next_task_id;
+        let max_task_id = self
+            .scheduled
+            .values()
+            .flat_map(|tasks| tasks.iter())
+            .map(|task| task.id)
+            .max()
+            .unwrap_or(0);
+        self.next_task_id = self.next_task_id.max(max_task_id.saturating_add(1));
+
+        // 进程在生成途中退出：把尚未确认的 scheduled 任务延后重试；
+        // autonomous 机会没有任务实体，直接丢弃即可，不消耗每日额度。
+        let now = now_ms();
+        let restored_pending = snapshot.pending_attempts.len();
+        for (_, pending) in snapshot.pending_attempts {
+            self.peers
+                .entry(pending.peer_id.clone())
+                .or_insert_with(|| PeerActivity::new(pending.source.clone(), pending.chat_id.clone()));
+            for mut task in pending.tasks {
+                task.send_at = now.saturating_add(TASK_RETRY_DELAY_MS);
+                self.next_task_id = self.next_task_id.max(task.id.saturating_add(1));
+                self.scheduled
+                    .entry(pending.peer_id.clone())
+                    .or_default()
+                    .push(task);
+            }
+        }
+        let task_count: usize = self.scheduled.values().map(Vec::len).sum();
+        self.log(format!(
+            "restored state from {:?}: {} peer(s), {} task(s), {} pending attempt(s)",
+            path,
+            self.peers.len(),
+            task_count,
+            restored_pending
+        ));
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    duration.as_millis() as u64
 }
 
 fn env_bool(name: &str, default: bool) -> bool {
@@ -306,6 +483,11 @@ fn random_percent(salt: &str) -> u64 {
     random_mod(100, salt)
 }
 
+fn new_trigger_id(peer_id: &str, now: u64) -> String {
+    let salt = format!("trigger:{}:{}", peer_id, now);
+    format!("proactive-{}-{:016x}", now, random_mod(u64::MAX, &salt))
+}
+
 fn scale_duration(base: Duration, multiplier: u64) -> Duration {
     Duration::from_secs(base.as_secs().saturating_mul(multiplier.max(1)))
 }
@@ -333,7 +515,7 @@ fn compute_next_autonomous_at(
     idle_jitter_pct: u64,
     cooldown_jitter_pct: u64,
     max_backoff_multiplier: u64,
-) -> Option<Instant> {
+) -> Option<u64> {
     let last_interaction = peer.last_interaction_at()?;
     let backoff = 2u64
         .saturating_pow(peer.unanswered_autonomous_count.min(8))
@@ -343,15 +525,15 @@ fn compute_next_autonomous_at(
         idle_jitter_pct,
         &format!("{}:idle:{}", peer_id, peer.unanswered_autonomous_count),
     );
-    let mut next_at = last_interaction + idle_delay;
+    let mut next_at = last_interaction.saturating_add(duration_ms(idle_delay));
 
-    if let Some(last_autonomous) = peer.last_autonomous_at {
+    if let Some(last_proactive) = peer.last_proactive_at.or(peer.last_autonomous_at) {
         let cooldown_delay = jitter_duration(
             scale_duration(cooldown, backoff),
             cooldown_jitter_pct,
             &format!("{}:cooldown:{}", peer_id, peer.unanswered_autonomous_count),
         );
-        let cooldown_at = last_autonomous + cooldown_delay;
+        let cooldown_at = last_proactive.saturating_add(duration_ms(cooldown_delay));
         if cooldown_at > next_at {
             next_at = cooldown_at;
         }
@@ -443,6 +625,158 @@ fn parse_note(args: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// 工具排程优先使用宿主显式传入的 peer。
+///
+/// `current_peer_id` 只是老入口的兼容兜底；多用户并发时它可能已经被另一个
+/// 请求覆盖，不能作为主路径。插件是独立 DLL，thread-local 跨不过来，
+/// 必须依赖 [`ToolContext`]。
+fn choose_tool_peer(
+    ctx_peer: Option<&str>,
+    current_peer_id: &str,
+    chat_id: &str,
+    source: &str,
+) -> String {
+    if let Some(peer) = ctx_peer.map(str::trim).filter(|p| !p.is_empty()) {
+        return peer.to_string();
+    }
+    if !current_peer_id.trim().is_empty() {
+        return current_peer_id.to_string();
+    }
+    if !chat_id.trim().is_empty() {
+        return peer_id_from_parts(source, chat_id);
+    }
+    String::new()
+}
+
+fn allocate_task_id(s: &mut SharedState) -> u64 {
+    let id = s.next_task_id;
+    s.next_task_id = s.next_task_id.saturating_add(1);
+    id
+}
+
+fn apply_proactive_result(s: &mut SharedState, data: &serde_json::Value) {
+    let trigger_id = data
+        .get("trigger_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if trigger_id.is_empty() {
+        return;
+    }
+    let Some(pending) = s.pending_attempts.remove(&trigger_id) else {
+        return;
+    };
+    let status = data
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("failed");
+    let now = now_ms();
+
+    if status == "sent" {
+        if let Some(peer) = s.peers.get_mut(&pending.peer_id) {
+            peer.last_proactive_at = Some(now);
+            if pending.reason == "autonomous_idle" {
+                peer.last_autonomous_at = Some(now);
+                peer.autonomous_count_today = peer.autonomous_count_today.saturating_add(1);
+                peer.unanswered_autonomous_count =
+                    peer.unanswered_autonomous_count.saturating_add(1);
+                peer.next_autonomous_at = compute_next_autonomous_at(
+                    &pending.peer_id,
+                    peer,
+                    s.autonomous_idle,
+                    s.autonomous_cooldown,
+                    s.autonomous_idle_jitter_pct,
+                    s.autonomous_cooldown_jitter_pct,
+                    s.autonomous_max_backoff_multiplier,
+                );
+            }
+        }
+        for task in pending.tasks {
+            if let ScheduleKind::Recurring(interval) = task.kind {
+                let id = allocate_task_id(s);
+                s.scheduled
+                    .entry(pending.peer_id.clone())
+                    .or_default()
+                    .push(ScheduledTask {
+                        id,
+                        send_at: now.saturating_add(duration_ms(interval)),
+                        kind: ScheduleKind::Recurring(interval),
+                        note: task.note,
+                        attempts: 0,
+                    });
+            }
+        }
+        s.log(format!(
+            "proactive result sent: trigger={} peer={}",
+            pending.trigger_id, pending.peer_id
+        ));
+    } else {
+        // 没送达：scheduled 任务重新排队；autonomous 只短暂冻结，不消耗额度。
+        for mut task in pending.tasks {
+            task.attempts = task.attempts.saturating_add(1);
+            if task.attempts >= TASK_MAX_ATTEMPTS {
+                s.log(format!(
+                    "dropping scheduled task {} after {} failed attempts",
+                    task.id, task.attempts
+                ));
+                continue;
+            }
+            task.send_at = now.saturating_add(TASK_RETRY_DELAY_MS);
+            s.scheduled
+                .entry(pending.peer_id.clone())
+                .or_default()
+                .push(task);
+        }
+        if pending.reason == "autonomous_idle" {
+            if let Some(peer) = s.peers.get_mut(&pending.peer_id) {
+                peer.next_autonomous_at = Some(now.saturating_add(AUTONOMOUS_RETRY_DELAY_MS));
+            }
+        }
+        s.log(format!(
+            "proactive result {}: trigger={} peer={}",
+            status, pending.trigger_id, pending.peer_id
+        ));
+    }
+    s.persist();
+}
+
+/// 同一轮里多条定时任务同时到期时，只发一条主动消息，把备注合起来。
+fn merge_due_notes(notes: &[String]) -> Option<String> {
+    let merged: Vec<&str> = notes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged.join("；"))
+    }
+}
+
+/// 给生成层一个本地时间锚点，免得凌晨三点说「刚晒了会儿太阳」。
+fn local_now_label() -> String {
+    let now = chrono::Local::now();
+    let weekday = match now.weekday() {
+        chrono::Weekday::Mon => "周一",
+        chrono::Weekday::Tue => "周二",
+        chrono::Weekday::Wed => "周三",
+        chrono::Weekday::Thu => "周四",
+        chrono::Weekday::Fri => "周五",
+        chrono::Weekday::Sat => "周六",
+        chrono::Weekday::Sun => "周日",
+    };
+    format!(
+        "{}月{}日 {} {:02}:{:02}",
+        now.month(),
+        now.day(),
+        weekday,
+        now.hour(),
+        now.minute()
+    )
+}
+
 // ── 工具：一次性定时 ─────────────────────────────────────────────────────────
 
 struct ScheduleOnceTool {
@@ -470,6 +804,16 @@ impl ToolExecutor for ScheduleOnceTool {
     }
 
     fn execute(&self, args: &serde_json::Value) -> ToolResult {
+        self.schedule(args, None)
+    }
+
+    fn execute_with_ctx(&self, args: &serde_json::Value, ctx: &ToolContext) -> ToolResult {
+        self.schedule(args, ctx.peer())
+    }
+}
+
+impl ScheduleOnceTool {
+    fn schedule(&self, args: &serde_json::Value, ctx_peer: Option<&str>) -> ToolResult {
         let delay = parse_delay_secs(args);
         if delay == 0 {
             return ToolResult::err("seconds/minutes 至少给一个且大于 0");
@@ -479,22 +823,20 @@ impl ToolExecutor for ScheduleOnceTool {
             Ok(g) => g,
             Err(_) => return ToolResult::err("state lock poisoned"),
         };
-        let peer_id = if !s.current_peer_id.is_empty() {
-            s.current_peer_id.clone()
-        } else if !s.chat_id.is_empty() {
-            peer_id_from_parts(&s.source, &s.chat_id)
-        } else {
-            String::new()
-        };
+        let peer_id = choose_tool_peer(ctx_peer, &s.current_peer_id, &s.chat_id, &s.source);
         if peer_id.is_empty() {
             return ToolResult::err("尚未确定目标会话，稍后再试");
         }
+        let task_id = allocate_task_id(&mut s);
         s.scheduled.entry(peer_id).or_default().push(ScheduledTask {
+            id: task_id,
             kind: ScheduleKind::Once,
-            send_at: Instant::now() + Duration::from_secs(delay),
+            send_at: now_ms().saturating_add(delay.saturating_mul(1000)),
             note: note.clone(),
+            attempts: 0,
         });
         s.log(format!("scheduled once in {}s (note={:?})", delay, note));
+        s.persist();
         ToolResult::ok(&format!("已安排：{} 秒后主动找用户一次", delay))
     }
 }
@@ -526,6 +868,16 @@ impl ToolExecutor for ScheduleRecurringTool {
     }
 
     fn execute(&self, args: &serde_json::Value) -> ToolResult {
+        self.schedule(args, None)
+    }
+
+    fn execute_with_ctx(&self, args: &serde_json::Value, ctx: &ToolContext) -> ToolResult {
+        self.schedule(args, ctx.peer())
+    }
+}
+
+impl ScheduleRecurringTool {
+    fn schedule(&self, args: &serde_json::Value, ctx_peer: Option<&str>) -> ToolResult {
         let delay = parse_delay_secs(args);
         if delay == 0 {
             return ToolResult::err("seconds/minutes 至少给一个且大于 0");
@@ -535,25 +887,23 @@ impl ToolExecutor for ScheduleRecurringTool {
             Ok(g) => g,
             Err(_) => return ToolResult::err("state lock poisoned"),
         };
-        let peer_id = if !s.current_peer_id.is_empty() {
-            s.current_peer_id.clone()
-        } else if !s.chat_id.is_empty() {
-            peer_id_from_parts(&s.source, &s.chat_id)
-        } else {
-            String::new()
-        };
+        let peer_id = choose_tool_peer(ctx_peer, &s.current_peer_id, &s.chat_id, &s.source);
         if peer_id.is_empty() {
             return ToolResult::err("尚未确定目标会话，稍后再试");
         }
+        let task_id = allocate_task_id(&mut s);
         s.scheduled.entry(peer_id).or_default().push(ScheduledTask {
+            id: task_id,
             kind: ScheduleKind::Recurring(Duration::from_secs(delay)),
-            send_at: Instant::now() + Duration::from_secs(delay),
+            send_at: now_ms().saturating_add(delay.saturating_mul(1000)),
             note: note.clone(),
+            attempts: 0,
         });
         s.log(format!(
             "scheduled recurring every {}s (note={:?})",
             delay, note
         ));
+        s.persist();
         ToolResult::ok(&format!(
             "已安排：每 {} 秒主动找用户一次（用户回复即停止）",
             delay
@@ -584,6 +934,14 @@ impl ProactivePlugin {
             state: Arc::new(Mutex::new(SharedState {
                 scheduled: HashMap::new(),
                 peers: HashMap::new(),
+                pending_attempts: HashMap::new(),
+                state_path: std::env::var("PROACTIVE_STATE_PATH")
+                    .ok()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| Some(PathBuf::from("data/proactive_state.json"))),
+                next_task_id: 1,
                 event_bus: None,
                 logger: None,
                 mode: ProactiveMode::Auto,
@@ -671,6 +1029,7 @@ impl Plugin for ProactivePlugin {
             s.agent_loop_goal_template = agent_loop_goal_template.clone();
             s.agent_loop_max_steps = agent_loop_max_steps;
             s.agent_loop_max_tool_rounds = agent_loop_max_tool_rounds;
+            s.load_persisted();
         }
 
         // 注册工具给 LLM。
@@ -731,25 +1090,47 @@ impl Plugin for ProactivePlugin {
             let _ = handle.join();
         }
         if let Ok(mut s) = self.state.lock() {
+            s.persist();
             s.event_bus = None;
             s.logger = None;
             s.scheduled.clear();
             s.peers.clear();
+            s.pending_attempts.clear();
         }
         log::info!("[proactive-plugin] stopped");
     }
 
     fn on_event(&self, event: &Event) -> bool {
-        // 关心用户/助手消息：用于自动检测会话、记录活跃时间，以及「用户回复即取消任务」。
-        if event.topic != "user.message" && event.topic != "assistant.message" {
+        // Pipeline 对每次主动触发回报最终结果。只有这里才提交“已开口”的次数；
+        // 模型跳过、限流、生成失败都不会吃掉每日额度或拉长退避。
+        if event.topic == "proactive.result" {
+            if let Ok(mut s) = self.state.lock() {
+                apply_proactive_result(&mut s, &event.data);
+            }
+            return true;
+        }
+
+        // 关心的 topic：
+        // - `user.message` / `assistant.message`：IM 通道的真实收发
+        // - `chat.activity`：HTTP / 手机通道的轻量心跳。手机走 `POST /api/chat`，
+        //   那条路不经过 pipeline、不发 `user.message`，不给这个心跳的话
+        //   proactive 永远看不到「有人说过话」，主动开口一次都不会触发。
+        if event.topic != "user.message"
+            && event.topic != "assistant.message"
+            && event.topic != "chat.activity"
+        {
             return true;
         }
 
         if let Ok(mut s) = self.state.lock() {
-            let now = Instant::now();
+            let now = now_ms();
             let event_source = source_from_event(&event.data).unwrap_or_else(|| s.source.clone());
             let event_chat_id = chat_id_from_event(&event.data);
             let event_peer_id = peer_id_from_event(&event.data, &event_source);
+            // 心跳按 role 区分说话方，语义对齐 user.message / assistant.message。
+            let is_user_turn = event.topic == "user.message"
+                || (event.topic == "chat.activity"
+                    && event.data.get("role").and_then(|v| v.as_str()) == Some("user"));
 
             // ── 自动检测 chat_id ──
             if !s.chat_id_from_env && s.chat_id.is_empty() {
@@ -788,12 +1169,15 @@ impl Plugin for ProactivePlugin {
                         .or_insert_with(|| PeerActivity::new(source.clone(), chat_id.clone()));
                     peer.source = source;
                     peer.chat_id = chat_id;
-                    if event.topic == "user.message" {
+                    if is_user_turn {
                         peer.last_user_at = Some(now);
                         peer.user_message_count = peer.user_message_count.saturating_add(1);
                         peer.unanswered_autonomous_count = 0;
                     } else {
                         peer.last_assistant_at = Some(now);
+                        if let Some(text) = event.data.get("text").and_then(|v| v.as_str()) {
+                            peer.remember_assistant(text);
+                        }
                     }
                     peer.reset_daily_count_if_needed();
                     if autonomous_enabled {
@@ -808,13 +1192,13 @@ impl Plugin for ProactivePlugin {
                         );
                     }
                 }
-                if event.topic == "user.message" {
+                if is_user_turn {
                     s.current_peer_id = peer_id;
                 }
             }
 
             // ── 用户回复 → 取消该会话全部已安排任务 ──
-            if event.topic == "user.message" {
+            if is_user_turn {
                 let scheduled_key = event_peer_id.unwrap_or_else(|| {
                     if !s.chat_id.is_empty() {
                         peer_id_from_parts(&s.source, &s.chat_id)
@@ -829,8 +1213,23 @@ impl Plugin for ProactivePlugin {
                             s.log("user replied — cancelled all scheduled tasks");
                         }
                     }
+                    let pending_ids: Vec<String> = s
+                        .pending_attempts
+                        .iter()
+                        .filter_map(|(id, pending)| {
+                            if pending.peer_id == scheduled_key {
+                                Some(id.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for id in pending_ids {
+                        s.pending_attempts.remove(&id);
+                    }
                 }
             }
+            s.persist();
         }
         true
     }
@@ -863,12 +1262,15 @@ fn background_loop(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
 }
 
 struct TriggerEvent {
+    trigger_id: String,
     peer_id: String,
     chat_id: String,
     source: String,
     note: Option<String>,
     reason: String,
     idle_secs: Option<u64>,
+    recent: Vec<String>,
+    now_label: String,
     send_proactive_trigger: bool,
     start_agent_loop: bool,
     agent_loop_goal: Option<String>,
@@ -885,6 +1287,24 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
             Ok(g) => g,
             Err(_) => return,
         };
+        let now = now_ms();
+
+        // 超时没等到 Pipeline 结果：按失败处理，避免一个 peer 永久卡在 pending。
+        let stale_ids: Vec<String> = s
+            .pending_attempts
+            .iter()
+            .filter_map(|(id, pending)| {
+                if now.saturating_sub(pending.started_at) > PENDING_RESULT_TIMEOUT_MS {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in stale_ids {
+            let data = serde_json::json!({"trigger_id": id, "status": "failed"});
+            apply_proactive_result(&mut s, &data);
+        }
 
         // 半自动模式且不在时间窗口 → 不触发，任务原样保留（顺延，进入窗口后补发）。
         let in_window = match s.mode {
@@ -895,10 +1315,20 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
             return;
         }
 
-        let now = Instant::now();
+        let now_label = local_now_label();
+        // 这一轮已经由定时任务触发的 peer；自主主动不要再追一条。
+        let mut triggered_scheduled: Vec<String> = Vec::new();
+        let peers_with_pending: Vec<String> = s
+            .pending_attempts
+            .values()
+            .map(|pending| pending.peer_id.clone())
+            .collect();
 
         let scheduled_keys: Vec<String> = s.scheduled.keys().cloned().collect();
         for peer_id in scheduled_keys {
+            if peers_with_pending.iter().any(|p| p == &peer_id) {
+                continue;
+            }
             let source = s
                 .peers
                 .get(&peer_id)
@@ -909,40 +1339,68 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
                 .get(&peer_id)
                 .map(|p| p.chat_id.clone())
                 .unwrap_or_else(|| chat_id_from_peer_id(&peer_id));
+            let recent = s
+                .peers
+                .get(&peer_id)
+                .map(|p| p.recent_assistant.clone())
+                .unwrap_or_default();
 
+            let mut due_notes: Vec<String> = Vec::new();
+            let mut due_tasks: Vec<ScheduledTask> = Vec::new();
+            let mut due_any = false;
             if let Some(tasks) = s.scheduled.get_mut(&peer_id) {
                 let mut keep: Vec<ScheduledTask> = Vec::with_capacity(tasks.len());
-                for mut task in tasks.drain(..) {
+                for task in tasks.drain(..) {
                     if now >= task.send_at {
-                        triggers.push(TriggerEvent {
-                            peer_id: peer_id.clone(),
-                            chat_id: chat_id.clone(),
-                            source: source.clone(),
-                            note: task.note.clone(),
-                            reason: "scheduled".to_string(),
-                            idle_secs: None,
-                            send_proactive_trigger: true,
-                            start_agent_loop: false,
-                            agent_loop_goal: None,
-                            agent_loop_max_steps: 0,
-                            agent_loop_max_tool_rounds: 0,
-                        });
-                        match task.kind {
-                            ScheduleKind::Once => { /* 触发后丢弃 */ }
-                            ScheduleKind::Recurring(iv) => {
-                                task.send_at = now + iv; // 重新计时，继续循环
-                                keep.push(task);
-                            }
+                        due_any = true;
+                        if let Some(note) = task.note.clone() {
+                            due_notes.push(note);
                         }
+                        due_tasks.push(task);
                     } else {
                         keep.push(task);
                     }
                 }
                 *tasks = keep;
             }
+
+            // 多条任务同时到期只发一条，别在几分钟内连发好几条主动消息。
+            if due_any {
+                let trigger_id = new_trigger_id(&peer_id, now);
+                s.pending_attempts.insert(
+                    trigger_id.clone(),
+                    PendingAttempt {
+                        trigger_id: trigger_id.clone(),
+                        peer_id: peer_id.clone(),
+                        source: source.clone(),
+                        chat_id: chat_id.clone(),
+                        reason: "scheduled".into(),
+                        started_at: now,
+                        tasks: due_tasks,
+                    },
+                );
+                triggers.push(TriggerEvent {
+                    trigger_id,
+                    peer_id: peer_id.clone(),
+                    chat_id,
+                    source,
+                    note: merge_due_notes(&due_notes),
+                    reason: "scheduled".to_string(),
+                    idle_secs: None,
+                    recent,
+                    now_label: now_label.clone(),
+                    send_proactive_trigger: true,
+                    start_agent_loop: false,
+                    agent_loop_goal: None,
+                    agent_loop_max_steps: 0,
+                    agent_loop_max_tool_rounds: 0,
+                });
+                triggered_scheduled.push(peer_id);
+            }
         }
 
         if s.autonomous_enabled {
+            let mut chance_snoozed = false;
             let idle_threshold = s.autonomous_idle;
             let cooldown = s.autonomous_cooldown;
             let min_user_messages = s.autonomous_min_user_messages;
@@ -966,6 +1424,7 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
                     }
                 })
                 .collect();
+            let mut pending_to_add: Vec<(String, PendingAttempt)> = Vec::new();
             for (peer_id, peer) in s.peers.iter_mut() {
                 peer.reset_daily_count_if_needed();
                 if peer.user_message_count < min_user_messages {
@@ -977,10 +1436,16 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
                 if peers_with_scheduled.iter().any(|p| p == peer_id) {
                     continue;
                 }
+                if peers_with_pending.iter().any(|p| p == peer_id) {
+                    continue;
+                }
+                if triggered_scheduled.iter().any(|p| p == peer_id) {
+                    continue;
+                }
                 let Some(last_interaction) = peer.last_interaction_at() else {
                     continue;
                 };
-                let idle_for = now.saturating_duration_since(last_interaction);
+                let idle_for = now.saturating_sub(last_interaction);
                 if peer.next_autonomous_at.is_none() {
                     peer.next_autonomous_at = compute_next_autonomous_at(
                         peer_id,
@@ -1004,49 +1469,80 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
                         idle_jitter_pct.max(50),
                         &format!("{}:snooze", peer_id),
                     );
-                    peer.next_autonomous_at = Some(now + snooze);
+                    peer.next_autonomous_at = Some(now.saturating_add(duration_ms(snooze)));
+                    chance_snoozed = true;
                     continue;
                 }
 
-                peer.last_autonomous_at = Some(now);
-                peer.autonomous_count_today = peer.autonomous_count_today.saturating_add(1);
-                peer.unanswered_autonomous_count =
-                    peer.unanswered_autonomous_count.saturating_add(1);
-                peer.next_autonomous_at = compute_next_autonomous_at(
-                    peer_id,
-                    peer,
-                    idle_threshold,
-                    cooldown,
-                    idle_jitter_pct,
-                    cooldown_jitter_pct,
-                    max_backoff_multiplier,
-                );
+                let recent = peer.recent_assistant.clone();
                 let start_agent_loop = agent_loop_mode != AgentLoopTriggerMode::Off;
                 let send_proactive_trigger = agent_loop_mode != AgentLoopTriggerMode::Replace;
+                let trigger_id = new_trigger_id(peer_id, now);
+                if send_proactive_trigger {
+                    pending_to_add.push((
+                        trigger_id.clone(),
+                        PendingAttempt {
+                            trigger_id: trigger_id.clone(),
+                            peer_id: peer_id.clone(),
+                            source: peer.source.clone(),
+                            chat_id: peer.chat_id.clone(),
+                            reason: "autonomous_idle".into(),
+                            started_at: now,
+                            tasks: Vec::new(),
+                        },
+                    ));
+                } else {
+                    // Agent Loop replace 分支没有 Pipeline 的 proactive.result 回调；
+                    // 保留旧的“触发即记账”语义，避免每日上限完全失效。
+                    peer.last_autonomous_at = Some(now);
+                    peer.last_proactive_at = Some(now);
+                    peer.autonomous_count_today =
+                        peer.autonomous_count_today.saturating_add(1);
+                    peer.unanswered_autonomous_count =
+                        peer.unanswered_autonomous_count.saturating_add(1);
+                    peer.next_autonomous_at = compute_next_autonomous_at(
+                        peer_id,
+                        peer,
+                        idle_threshold,
+                        cooldown,
+                        idle_jitter_pct,
+                        cooldown_jitter_pct,
+                        max_backoff_multiplier,
+                    );
+                }
                 let agent_loop_goal = if start_agent_loop {
                     Some(render_agent_loop_goal(
                         &agent_loop_goal_template,
                         &peer.source,
                         &peer.chat_id,
                         peer_id,
-                        Some(idle_for.as_secs()),
+                        Some(idle_for / 1000),
                     ))
                 } else {
                     None
                 };
                 triggers.push(TriggerEvent {
+                    trigger_id,
                     peer_id: peer_id.clone(),
                     chat_id: peer.chat_id.clone(),
                     source: peer.source.clone(),
                     note: None,
                     reason: "autonomous_idle".to_string(),
-                    idle_secs: Some(idle_for.as_secs()),
+                    idle_secs: Some(idle_for / 1000),
+                    recent,
+                    now_label: now_label.clone(),
                     send_proactive_trigger,
                     start_agent_loop,
                     agent_loop_goal,
                     agent_loop_max_steps,
                     agent_loop_max_tool_rounds,
                 });
+            }
+            for (trigger_id, pending) in pending_to_add {
+                s.pending_attempts.insert(trigger_id, pending);
+            }
+            if chance_snoozed && triggers.is_empty() {
+                s.persist();
             }
         }
         for trigger in &triggers {
@@ -1069,6 +1565,9 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
                 ));
             }
         }
+        if !triggers.is_empty() {
+            s.persist();
+        }
         s.event_bus.clone()
     };
 
@@ -1079,10 +1578,13 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
         for trigger in triggers {
             if trigger.send_proactive_trigger {
                 let mut data = serde_json::json!({
+                    "trigger_id": trigger.trigger_id.clone(),
                     "chat_id": trigger.chat_id.clone(),
                     "source": trigger.source.clone(),
                     "peer_id": trigger.peer_id.clone(),
                     "reason": trigger.reason.clone(),
+                    "now": trigger.now_label.clone(),
+                    "recent": trigger.recent.clone(),
                 });
                 if let Some(n) = trigger.note.clone() {
                     data["note"] = serde_json::json!(n);
@@ -1122,6 +1624,50 @@ fn tick(state: &Arc<Mutex<SharedState>>) {
 mod tests {
     use super::*;
 
+    fn test_state() -> SharedState {
+        SharedState {
+            scheduled: HashMap::new(),
+            peers: HashMap::new(),
+            pending_attempts: HashMap::new(),
+            state_path: None,
+            next_task_id: 1,
+            event_bus: None,
+            logger: None,
+            mode: ProactiveMode::Auto,
+            time_windows: Vec::new(),
+            chat_id: String::new(),
+            source: String::new(),
+            current_peer_id: String::new(),
+            chat_id_from_env: false,
+            source_from_env: false,
+            autonomous_enabled: true,
+            autonomous_idle: Duration::from_secs(600),
+            autonomous_cooldown: Duration::from_secs(1800),
+            autonomous_min_user_messages: 1,
+            autonomous_idle_jitter_pct: 0,
+            autonomous_cooldown_jitter_pct: 0,
+            autonomous_chance_pct: 100,
+            autonomous_daily_limit: 6,
+            autonomous_max_backoff_multiplier: 4,
+            agent_loop_mode: AgentLoopTriggerMode::Off,
+            agent_loop_goal_template: String::new(),
+            agent_loop_max_steps: 6,
+            agent_loop_max_tool_rounds: 3,
+        }
+    }
+
+    fn pending_autonomous(now: u64) -> PendingAttempt {
+        PendingAttempt {
+            trigger_id: "t1".into(),
+            peer_id: "android:yueyue".into(),
+            source: "android".into(),
+            chat_id: "yueyue".into(),
+            reason: "autonomous_idle".into(),
+            started_at: now,
+            tasks: Vec::new(),
+        }
+    }
+
     #[test]
     fn jitter_duration_stays_within_bounds() {
         let value = jitter_duration(Duration::from_secs(100), 20, "test-jitter");
@@ -1132,7 +1678,7 @@ mod tests {
 
     #[test]
     fn unanswered_autonomous_backoff_extends_next_time() {
-        let now = Instant::now();
+        let now = now_ms();
         let mut peer = PeerActivity::new("test".into(), "chat".into());
         peer.last_user_at = Some(now);
         peer.unanswered_autonomous_count = 2;
@@ -1148,7 +1694,7 @@ mod tests {
         )
         .expect("next autonomous time");
 
-        assert!(next >= now + Duration::from_secs(400));
+        assert!(next >= now.saturating_add(400_000));
     }
 
     #[test]
@@ -1197,6 +1743,335 @@ mod tests {
         assert!(goal.contains("source=wechat"));
         assert!(goal.contains("chat_id=wxid"));
         assert!(goal.contains("空闲约 未知 秒"));
+    }
+
+    #[test]
+    fn remember_assistant_keeps_only_recent_lines() {
+        let mut peer = PeerActivity::new("android".into(), "yueyue".into());
+        for text in ["一", "二", "三", "四"] {
+            peer.remember_assistant(text);
+        }
+
+        assert_eq!(peer.recent_assistant, vec!["二", "三", "四"]);
+    }
+
+    #[test]
+    fn remember_assistant_ignores_blank_and_truncates() {
+        let mut peer = PeerActivity::new("android".into(), "yueyue".into());
+        peer.remember_assistant("   ");
+        assert!(peer.recent_assistant.is_empty());
+
+        let long = "字".repeat(200);
+        peer.remember_assistant(&long);
+        assert_eq!(peer.recent_assistant[0].chars().count(), 80);
+    }
+
+    #[test]
+    fn scheduled_proactive_pushes_back_next_autonomous() {
+        let now = now_ms();
+        let mut peer = PeerActivity::new("test".into(), "chat".into());
+        peer.last_user_at = Some(now);
+        peer.last_proactive_at = Some(now);
+
+        let next = compute_next_autonomous_at(
+            "test:chat",
+            &peer,
+            Duration::from_secs(1),
+            Duration::from_secs(600),
+            0,
+            0,
+            4,
+        )
+        .expect("next autonomous time");
+
+        assert!(next >= now.saturating_add(600_000));
+    }
+
+    #[test]
+    fn merge_due_notes_combines_and_skips_blanks() {
+        let notes = vec![
+            "  ".to_string(),
+            "问他吃没吃饭".to_string(),
+            "提醒他吃药".to_string(),
+        ];
+        assert_eq!(
+            merge_due_notes(&notes).as_deref(),
+            Some("问他吃没吃饭；提醒他吃药")
+        );
+        assert_eq!(merge_due_notes(&[]), None);
+    }
+
+    #[test]
+    fn tool_peer_prefers_request_context_over_global_last_speaker() {
+        assert_eq!(
+            choose_tool_peer(Some("android:alice"), "telegram:bob", "bob", "telegram"),
+            "android:alice"
+        );
+        assert_eq!(
+            choose_tool_peer(Some("  "), "telegram:bob", "bob", "telegram"),
+            "telegram:bob"
+        );
+        assert_eq!(
+            choose_tool_peer(None, "", "bob", "telegram"),
+            "telegram:bob"
+        );
+    }
+
+    #[test]
+    fn schedule_once_uses_tool_context_peer_instead_of_global_state() {
+        let state = Arc::new(Mutex::new(test_state()));
+        state.lock().unwrap().current_peer_id = "telegram:bob".into();
+        let tool = ScheduleOnceTool {
+            state: Arc::clone(&state),
+        };
+
+        let result = tool.execute_with_ctx(
+            &serde_json::json!({"seconds": 60, "note": "提醒吃药"}),
+            &ToolContext::new("android:alice"),
+        );
+        assert!(result.success, "{result:?}");
+
+        let state = state.lock().unwrap();
+        assert!(state.scheduled.contains_key("android:alice"));
+        assert!(!state.scheduled.contains_key("telegram:bob"));
+    }
+
+    #[test]
+    fn skipped_autonomous_result_does_not_consume_quota_or_backoff() {
+        let now = now_ms();
+        let mut s = test_state();
+        let mut peer = PeerActivity::new("android".into(), "yueyue".into());
+        peer.last_user_at = Some(now.saturating_sub(1_000));
+        peer.last_assistant_at = Some(now.saturating_sub(1_000));
+        peer.user_message_count = 1;
+        peer.next_autonomous_at = Some(now.saturating_sub(1));
+        s.peers.insert("android:yueyue".into(), peer);
+        s.pending_attempts
+            .insert("t1".into(), pending_autonomous(now));
+
+        apply_proactive_result(
+            &mut s,
+            &serde_json::json!({
+                "trigger_id": "t1",
+                "status": "skipped",
+            }),
+        );
+
+        let peer = &s.peers["android:yueyue"];
+        assert_eq!(peer.autonomous_count_today, 0);
+        assert_eq!(peer.unanswered_autonomous_count, 0);
+        assert!(peer.last_proactive_at.is_none());
+        assert!(peer.next_autonomous_at.unwrap() >= now + AUTONOMOUS_RETRY_DELAY_MS);
+        assert!(s.pending_attempts.is_empty());
+    }
+
+    #[test]
+    fn sent_autonomous_result_commits_quota_and_backoff() {
+        let now = now_ms();
+        let mut s = test_state();
+        let mut peer = PeerActivity::new("android".into(), "yueyue".into());
+        peer.last_user_at = Some(now.saturating_sub(1_000));
+        peer.last_assistant_at = Some(now.saturating_sub(1_000));
+        peer.user_message_count = 1;
+        s.peers.insert("android:yueyue".into(), peer);
+        s.pending_attempts
+            .insert("t1".into(), pending_autonomous(now));
+
+        apply_proactive_result(
+            &mut s,
+            &serde_json::json!({
+                "trigger_id": "t1",
+                "status": "sent",
+            }),
+        );
+
+        let peer = &s.peers["android:yueyue"];
+        assert_eq!(peer.autonomous_count_today, 1);
+        assert_eq!(peer.unanswered_autonomous_count, 1);
+        assert!(peer.last_proactive_at.is_some());
+        assert!(s.pending_attempts.is_empty());
+    }
+
+    #[test]
+    fn scheduled_tasks_survive_persist_and_reload() {
+        let path = std::env::temp_dir().join(format!(
+            "proactive-state-test-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        let now = now_ms();
+        let mut s = test_state();
+        s.state_path = Some(path.clone());
+        s.scheduled.insert(
+            "android:yueyue".into(),
+            vec![ScheduledTask {
+                id: 7,
+                kind: ScheduleKind::Once,
+                send_at: now + 60_000,
+                note: Some("提醒吃药".into()),
+                attempts: 0,
+            }],
+        );
+        s.next_task_id = 8;
+        s.persist();
+
+        let mut restored = test_state();
+        restored.state_path = Some(path.clone());
+        restored.load_persisted();
+
+        let task = &restored.scheduled["android:yueyue"][0];
+        assert_eq!(task.id, 7);
+        assert_eq!(task.note.as_deref(), Some("提醒吃药"));
+        assert_eq!(restored.next_task_id, 8);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pending_scheduled_tasks_are_requeued_on_reload() {
+        let path = std::env::temp_dir().join(format!(
+            "proactive-pending-test-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        let now = now_ms();
+        let mut s = test_state();
+        s.state_path = Some(path.clone());
+        s.pending_attempts.insert(
+            "t1".into(),
+            PendingAttempt {
+                trigger_id: "t1".into(),
+                peer_id: "android:yueyue".into(),
+                source: "android".into(),
+                chat_id: "yueyue".into(),
+                reason: "scheduled".into(),
+                started_at: now,
+                tasks: vec![ScheduledTask {
+                    id: 4,
+                    kind: ScheduleKind::Once,
+                    send_at: now,
+                    note: Some("提醒吃药".into()),
+                    attempts: 0,
+                }],
+            },
+        );
+        s.persist();
+
+        let mut restored = test_state();
+        restored.state_path = Some(path.clone());
+        restored.load_persisted();
+
+        assert!(restored.pending_attempts.is_empty());
+        assert!(restored.peers.contains_key("android:yueyue"));
+        let task = &restored.scheduled["android:yueyue"][0];
+        assert_eq!(task.id, 4);
+        assert!(task.send_at >= now.saturating_add(TASK_RETRY_DELAY_MS - 1_000));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scheduled_result_reschedules_only_recurring_tasks() {
+        let now = now_ms();
+        let mut s = test_state();
+        s.pending_attempts.insert(
+            "t1".into(),
+            PendingAttempt {
+                trigger_id: "t1".into(),
+                peer_id: "android:yueyue".into(),
+                source: "android".into(),
+                chat_id: "yueyue".into(),
+                reason: "scheduled".into(),
+                started_at: now,
+                tasks: vec![
+                    ScheduledTask {
+                        id: 1,
+                        kind: ScheduleKind::Once,
+                        send_at: now,
+                        note: Some("叫醒".into()),
+                        attempts: 0,
+                    },
+                    ScheduledTask {
+                        id: 2,
+                        kind: ScheduleKind::Recurring(Duration::from_secs(60)),
+                        send_at: now,
+                        note: Some("喝水".into()),
+                        attempts: 0,
+                    },
+                ],
+            },
+        );
+
+        apply_proactive_result(
+            &mut s,
+            &serde_json::json!({"trigger_id": "t1", "status": "sent"}),
+        );
+
+        let tasks = &s.scheduled["android:yueyue"];
+        assert_eq!(tasks.len(), 1);
+        assert!(matches!(tasks[0].kind, ScheduleKind::Recurring(_)));
+        assert!(tasks[0].send_at >= now.saturating_add(59_000));
+    }
+
+    #[test]
+    fn failed_scheduled_result_requeues_with_attempt_count() {
+        let now = now_ms();
+        let mut s = test_state();
+        s.pending_attempts.insert(
+            "t1".into(),
+            PendingAttempt {
+                trigger_id: "t1".into(),
+                peer_id: "android:yueyue".into(),
+                source: "android".into(),
+                chat_id: "yueyue".into(),
+                reason: "scheduled".into(),
+                started_at: now,
+                tasks: vec![ScheduledTask {
+                    id: 3,
+                    kind: ScheduleKind::Once,
+                    send_at: now,
+                    note: Some("提醒吃药".into()),
+                    attempts: 0,
+                }],
+            },
+        );
+
+        apply_proactive_result(
+            &mut s,
+            &serde_json::json!({"trigger_id": "t1", "status": "failed"}),
+        );
+
+        let task = &s.scheduled["android:yueyue"][0];
+        assert_eq!(task.attempts, 1);
+        assert!(task.send_at >= now.saturating_add(TASK_RETRY_DELAY_MS));
+    }
+
+    #[test]
+    fn proactive_result_event_routes_to_pending_attempt() {
+        let plugin = ProactivePlugin::new();
+        let now = now_ms();
+        {
+            let mut s = plugin.state.lock().unwrap();
+            s.state_path = None;
+            let mut peer = PeerActivity::new("android".into(), "yueyue".into());
+            peer.last_user_at = Some(now.saturating_sub(1_000));
+            s.peers.insert("android:yueyue".into(), peer);
+            s.pending_attempts
+                .insert("t1".into(), pending_autonomous(now));
+        }
+
+        let event = Event::new(
+            "proactive.result",
+            serde_json::json!({
+                "trigger_id": "t1",
+                "peer_id": "android:yueyue",
+                "status": "sent",
+            }),
+            "pipeline",
+        );
+        assert!(plugin.on_event(&event));
+
+        let s = plugin.state.lock().unwrap();
+        assert!(s.pending_attempts.is_empty());
+        assert_eq!(s.peers["android:yueyue"].autonomous_count_today, 1);
     }
 }
 

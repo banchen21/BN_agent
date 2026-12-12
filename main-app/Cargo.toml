@@ -15,12 +15,20 @@ dotenvy = "0.15"
 libloading = "0.8"
 reqwest = { version = "0.12", features = ["json", "stream"] }
 base64 = "0.22"
+# 视觉请求前压图（长边 1280 / JPEG q85）：手机原图 5~8MB 直接发会让上游算到 60s+
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 futures-util = "0.3"
 futures-executor = "0.3"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt", "time", "sync", "process", "io-util"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 csv = "1"
+# 聊天文件正文提取：GBK 文本 / Office(docx,xlsx,pptx) / PDF 压缩流。
+# 全部是纯本地解析，不引入任何外部服务；default-features 关掉是为了避免 zip
+# 默认拉起 zopfli / zlib-rs 等额外依赖（只用已在工作区锁定的 flate2）。
+encoding_rs = "0.8"
+flate2 = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

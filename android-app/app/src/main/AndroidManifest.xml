@@ -7,6 +7,8 @@
     <!-- 真实通话：麦克风已在上方，视频通话需要摄像头；免提切换需要音频设置权限 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 来电响铃时振动提醒（铃声走 RingtoneManager，不需要额外权限） -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- 通话时离开 App 仍要继续收发音视频（系统通话浮窗） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
@@ -43,7 +45,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:windowSoftInputMode="adjustNothing"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.ShiYu">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

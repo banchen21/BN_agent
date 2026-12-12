@@ -142,10 +142,15 @@ pub struct Vad {
     min_speech_ms: u32,
     min_silence_ms: u32,
     max_utterance_ms: u32,
+    /// 起音前的补白。能量 VAD 从第一个过门限的帧才开始收，
+    /// 中文单字的声母/气声很容易在这之前被截掉，ASR 就会听成空白。
+    prefix_samples: usize,
     /// 当前句子的 PCM（16k mono）。
     current: Vec<i16>,
     /// 当前帧内部缓冲（不足一帧时累积）。
     pending: Vec<i16>,
+    /// 尚未进入语音状态时保留的最近一小段音频。
+    pre_roll: Vec<i16>,
     /// 当前句中已经连续静音的帧数。
     silent_frames: u32,
     /// 当前句中有声帧数（用于过滤咳嗽/碰撞等短噪声）。
@@ -162,12 +167,14 @@ impl Vad {
         Self {
             sample_rate,
             frame_ms: 20,
-            energy_threshold: 220.0,
-            min_speech_ms: 200,
+            energy_threshold: 180.0,
+            min_speech_ms: 120,
             min_silence_ms: 600,
             max_utterance_ms: 30_000,
+            prefix_samples: (sample_rate as usize * 200) / 1000,
             current: Vec::new(),
             pending: Vec::new(),
+            pre_roll: Vec::new(),
             silent_frames: 0,
             speech_frames: 0,
             total_frames: 0,
@@ -178,6 +185,12 @@ impl Vad {
 
     pub fn with_silence_ms(mut self, ms: u32) -> Self {
         self.min_silence_ms = ms.max(100);
+        self
+    }
+
+    pub fn with_prefix_ms(mut self, ms: u32) -> Self {
+        self.prefix_samples = (self.sample_rate as usize * ms as usize) / 1000;
+        self.pre_roll.clear();
         self
     }
 
@@ -217,6 +230,7 @@ impl Vad {
     /// 外部强制收句（挂断 / 对方离房）。
     pub fn flush(&mut self) -> Option<Vec<i16>> {
         self.pending.clear();
+        self.pre_roll.clear();
         let sentence = if self.speech_frames >= self.frames_for(self.min_speech_ms) {
             Some(std::mem::take(&mut self.current))
         } else {
@@ -229,19 +243,38 @@ impl Vad {
 
     fn reset(&mut self) {
         self.current.clear();
+        self.pre_roll.clear();
         self.silent_frames = 0;
         self.speech_frames = 0;
         self.total_frames = 0;
         self.in_speech = false;
     }
 
+    fn remember_pre_roll(&mut self, frame: &[i16]) {
+        if self.prefix_samples == 0 {
+            return;
+        }
+        self.pre_roll.extend_from_slice(frame);
+        let excess = self.pre_roll.len().saturating_sub(self.prefix_samples);
+        if excess > 0 {
+            self.pre_roll.drain(..excess);
+        }
+    }
+
     fn process_frame_with(&mut self, frame: &[i16], threshold: f64) -> Option<Vec<i16>> {
         let energy = rms(frame);
         let voiced = energy >= threshold;
-        if !self.in_speech && !voiced {
-            return None;
+        if !self.in_speech {
+            if !voiced {
+                self.remember_pre_roll(frame);
+                return None;
+            }
+            self.in_speech = true;
+            if !self.pre_roll.is_empty() {
+                self.current.extend_from_slice(&self.pre_roll);
+                self.pre_roll.clear();
+            }
         }
-        self.in_speech = true;
         self.total_frames += 1;
         if voiced {
             self.speech_frames += 1;
@@ -340,6 +373,18 @@ mod tests {
         sentences.extend(vad.push(&tone(1600, 4000))); // 100ms
         sentences.extend(vad.push(&vec![0i16; RATE as usize]));
         assert!(sentences.is_empty());
+    }
+
+    #[test]
+    fn vad_keeps_a_short_word_with_prefix() {
+        let mut vad = Vad::new(RATE).with_silence_ms(450);
+        let mut audio = vec![0i16; RATE as usize * 300 / 1000];
+        audio.extend(tone(RATE as usize * 150 / 1000, 4000));
+        audio.extend(vec![0i16; RATE as usize * 500 / 1000]);
+        let sentences = vad.push(&audio);
+        assert_eq!(sentences.len(), 1);
+        // 起音前的 200ms 也应在句子里，避免单字声母被切掉。
+        assert!(sentences[0].len() > RATE as usize * 300 / 1000);
     }
 
     #[test]

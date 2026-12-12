@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "title": "JEV 决策判定",
+  "description": "TypeSafe JEV（System One）结构化决策：choice / noul / score",
+  "fields": {
+    "api_key": {
+      "type": "string",
+      "default": "",
+      "secret": true,
+      "description": "TypeSafe API Key；留空时回退环境变量 TYPESAFE_API_KEY",
+      "placeholder": "user_..."
+    },
+    "base_url": {
+      "type": "string",
+      "default": "https://api.typesafe.ai/v1",
+      "secret": false,
+      "description": "JEV API 基础地址；本机网络不通时可在保存前改成可用代理地址",
+      "placeholder": "https://api.typesafe.ai/v1"
+    },
+    "model": {
+      "type": "string",
+      "default": "jev-latest",
+      "secret": false,
+      "description": "JEV 模型 ID（实际版本以响应中的 model 为准）",
+      "placeholder": "jev-latest"
+    },
+    "timeout_ms": {
+      "type": "int",
+      "default": 10000,
+      "min": 1000,
+      "max": 60000,
+      "secret": false,
+      "description": "单次决策请求超时（毫秒）"
+    }
+  }
+}
