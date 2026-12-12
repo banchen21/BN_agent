@@ -201,12 +201,14 @@ impl LlmConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.8);
 
-        // 内容审核拒答不是错误响应，RetryActor 不会重试；这里自己重试，
-        // 默认 2 次（第一次原样重生成，第二次稍抬温度换一种说法）。
+        // 内容审核拒答不是错误响应，RetryActor 不会重试；这里自己重试。
+        // 默认 3 次：第一次就切备用上游，后两次继续抬温度换采样。
+        // 实测单次拒答很常见（约两成），三次都拒的概率已经很低；
+        // 仍拒答说明这条内容两边都过不了，按失败返回比把审核文案当台词强。
         let safety_refusal_retries = std::env::var("LLM_SAFETY_REFUSAL_RETRIES")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2);
+            .unwrap_or(3);
         // 换一家上游重生成。留空则维持原模型（纯 OpenAI 兼容部署不会误配）。
         let safety_refusal_fallback_model = std::env::var("LLM_SAFETY_FALLBACK_MODEL")
             .ok()
@@ -1319,6 +1321,15 @@ async fn stream_llm(
         return Err(err);
     }
 
+    // 网关实际路由到的上游模型（magpie 的 X-Magpie-Model）。拒答时打出来，
+    // 才能判断是哪个 provider 在拦、备用路由有没有生效。
+    let upstream_model = response
+        .headers()
+        .get("x-magpie-model")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
     let mut full_content = String::new();
     // 拒答可能跨 chunk 到达：在确认「不是拒答」之前先扣住，确认是拒答就整段丢掉，
     // 不让审核文案以流式片段的形式先一步推到手机 / IM / 语音。
@@ -1453,6 +1464,18 @@ async fn stream_llm(
         tool_calls: collected_tool_calls,
     };
 
+    if is_safety_refusal(&result.content) {
+        log::warn!(
+            "[LlmActor] safety refusal: requested={} upstream={}",
+            body["model"].as_str().unwrap_or("?"),
+            if upstream_model.is_empty() {
+                "?"
+            } else {
+                upstream_model.as_str()
+            }
+        );
+    }
+
     let preview = truncate_preview(&full_content, 200);
     let mut payload = meta.payload_base();
     payload["content_preview"] = serde_json::json!(preview);
@@ -1492,6 +1515,12 @@ async fn call_llm(
         })?;
 
     let status = response.status();
+    let upstream_model = response
+        .headers()
+        .get("x-magpie-model")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let json: serde_json::Value = response.json().await.map_err(|e| {
         let err = format!("LLM JSON parse error: {}", e);
         event_bus.do_send(Event::new(
@@ -1514,6 +1543,17 @@ async fn call_llm(
     }
 
     let llm_response = parse_chat_completion_response(&json);
+    if is_safety_refusal(&llm_response.content) {
+        log::warn!(
+            "[LlmActor] safety refusal: requested={} upstream={}",
+            body["model"].as_str().unwrap_or("?"),
+            if upstream_model.is_empty() {
+                "?"
+            } else {
+                upstream_model.as_str()
+            }
+        );
+    }
     let tc_count = llm_response.tool_calls.len();
     let preview = truncate_preview(&llm_response.content, 200);
     event_bus.do_send(Event::new(
