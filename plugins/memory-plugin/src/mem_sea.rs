@@ -2825,9 +2825,12 @@ mod tests {
     #[test]
     fn timeline_is_chronological() {
         let conn = sea();
-        index_message_at(&conn, "tg:1", "user", "第一条消息", Some("2026-11-01 09:00:00")).unwrap();
-        index_message_at(&conn, "tg:1", "user", "第二条消息", Some("2026-11-02 09:00:00")).unwrap();
-        index_message_at(&conn, "tg:1", "user", "第三条消息", Some("2026-11-03 09:00:00")).unwrap();
+        let d3 = days_ago(3, "09:00");
+        let d2 = days_ago(2, "09:00");
+        let d1 = days_ago(1, "09:00");
+        index_message_at(&conn, "tg:1", "user", "第一条消息", Some(&d3)).unwrap();
+        index_message_at(&conn, "tg:1", "user", "第二条消息", Some(&d2)).unwrap();
+        index_message_at(&conn, "tg:1", "user", "第三条消息", Some(&d1)).unwrap();
 
         let hits = timeline(&conn, "tg:1", Some(30), 10).unwrap();
         assert_eq!(hits.len(), 3);
@@ -3025,6 +3028,19 @@ mod tests {
         for (ts, role, text) in rows {
             index_message_at(conn, "tg:1", role, text, Some(ts)).unwrap();
         }
+    }
+
+    /// 相对今天生成时间戳：固定日期遇上「最近 N 天」的窗口，过一次就集体失败。
+    fn days_ago(days: i64, hm: &str) -> String {
+        format!(
+            "{} {}:00",
+            (chrono::Local::now() - chrono::Duration::days(days)).format("%Y-%m-%d"),
+            hm
+        )
+    }
+
+    fn mmdd(ts: &str) -> &str {
+        &ts[5..10]
     }
 
     #[test]
@@ -3337,30 +3353,45 @@ mod tests {
 
     /// 五段对话：三天都在聊「雅思」，中间夹着两次别的话题。
     /// 线索应该把三张雅思卡串起来，别的不许进来。
-    fn seed_thread_corpus(conn: &Connection) {
+    ///
+    /// 日期相对今天生成（返回第一天/最后一天/追加句所在天的时间戳）：
+    /// 固定日期配 `recent_threads(30 天)` 窗口，过一个月这组测试就整片腐烂。
+    fn seed_thread_corpus(conn: &Connection) -> (String, String, String) {
+        let d16 = days_ago(16, "10:00");
+        let d16b = days_ago(16, "10:02");
+        let d15 = days_ago(15, "09:00");
+        let d15b = days_ago(15, "09:01");
+        let d14 = days_ago(14, "20:00");
+        let d14b = days_ago(14, "20:03");
+        let d13 = days_ago(13, "09:30");
+        let d13b = days_ago(13, "09:32");
+        let d12 = days_ago(12, "21:00");
+        let d12b = days_ago(12, "21:05");
+        let late = days_ago(10, "19:00");
         seed(
             conn,
             &[
-                ("2026-11-01 10:00:00", "user", "我打算明年一月考雅思，现在开始准备"),
-                ("2026-11-01 10:02:00", "assistant", "雅思词汇先背起来，每天五十个"),
-                ("2026-11-02 09:00:00", "user", "楼下超市的鲜牛奶今天打折"),
-                ("2026-11-02 09:01:00", "assistant", "顺手买一袋全麦面包"),
-                ("2026-11-03 20:00:00", "user", "雅思听力好难，真题错一半"),
-                ("2026-11-03 20:03:00", "assistant", "听力要精听，一句一句来"),
-                ("2026-11-04 09:30:00", "user", "家里路由器又断流了"),
-                ("2026-11-04 09:32:00", "assistant", "先重启试试，不行换信道"),
-                ("2026-11-05 21:00:00", "user", "雅思成绩出来了，总分七点五"),
-                ("2026-11-05 21:05:00", "assistant", "太棒了，这次稳了"),
+                (d16.as_str(), "user", "我打算明年一月考雅思，现在开始准备"),
+                (d16b.as_str(), "assistant", "雅思词汇先背起来，每天五十个"),
+                (d15.as_str(), "user", "楼下超市的鲜牛奶今天打折"),
+                (d15b.as_str(), "assistant", "顺手买一袋全麦面包"),
+                (d14.as_str(), "user", "雅思听力好难，真题错一半"),
+                (d14b.as_str(), "assistant", "听力要精听，一句一句来"),
+                (d13.as_str(), "user", "家里路由器又断流了"),
+                (d13b.as_str(), "assistant", "先重启试试，不行换信道"),
+                (d12.as_str(), "user", "雅思成绩出来了，总分七点五"),
+                (d12b.as_str(), "assistant", "太棒了，这次稳了"),
             ],
         );
         build_scenes(conn, "tg:1", 45, 80).unwrap();
         upsert_entities(conn, "tg:1", &[("雅思".to_string(), "thing".to_string())]).unwrap();
+        (d16, d12, late)
     }
 
     #[test]
     fn threads_merge_cross_day_scenes() {
         let conn = sea();
-        seed_thread_corpus(&conn);
+        let (first, last, _) = seed_thread_corpus(&conn);
 
         let built = build_threads(&conn, "tg:1").unwrap();
         assert_eq!(built, 1, "只有「雅思」跨了三天，应该只出一条线索");
@@ -3372,8 +3403,8 @@ mod tests {
         assert_eq!(thread.event_count, 6);
         assert!(thread.label.contains("雅思"), "{}", thread.label);
         // 进展摘要按时间串起来：头尾日期都在
-        assert!(thread.summary.contains("11-01"), "{}", thread.summary);
-        assert!(thread.summary.contains("11-05"), "{}", thread.summary);
+        assert!(thread.summary.contains(mmdd(&first)), "{}", thread.summary);
+        assert!(thread.summary.contains(mmdd(&last)), "{}", thread.summary);
         assert!(thread.summary.contains('→'), "{}", thread.summary);
 
         // 别人没有这片海，也就没有这条线
@@ -3383,7 +3414,7 @@ mod tests {
     #[test]
     fn threads_for_events_maps_back_through_scenes() {
         let conn = sea();
-        seed_thread_corpus(&conn);
+        let (first, _, _) = seed_thread_corpus(&conn);
         build_threads(&conn, "tg:1").unwrap();
 
         // 模拟召回命中：搜「听力」命中 11-03 那条，应该能翻出整条雅思线索
@@ -3398,23 +3429,24 @@ mod tests {
         let text = render_threads(&threads, 400);
         assert!(text.starts_with("[记忆][线索]"), "{}", text);
         assert!(text.contains("3 次聊起"), "{}", text);
-        assert!(text.contains("11-01"), "{}", text);
+        assert!(text.contains(mmdd(&first)), "{}", text);
     }
 
     #[test]
     fn threads_fingerprint_skips_rebuild() {
         let conn = sea();
-        seed_thread_corpus(&conn);
+        let (_, _, late) = seed_thread_corpus(&conn);
         assert_eq!(build_threads(&conn, "tg:1").unwrap(), 1);
         // 卡没变，第二次不动
         assert_eq!(build_threads(&conn, "tg:1").unwrap(), 0);
 
         // 新聊了一场雅思 → 重新建卡 → 线索重算，把新卡也串进来
+        let late2 = late.replace("19:00:00", "19:02:00");
         seed(
             &conn,
             &[
-                ("2026-11-07 19:00:00", "user", "雅思口语预约成功了"),
-                ("2026-11-07 19:02:00", "assistant", "考前多练自我介绍"),
+                (late.as_str(), "user", "雅思口语预约成功了"),
+                (late2.as_str(), "assistant", "考前多练自我介绍"),
             ],
         );
         build_scenes(&conn, "tg:1", 45, 80).unwrap();
@@ -3423,7 +3455,11 @@ mod tests {
         let threads = recent_threads(&conn, "tg:1", 30, 10).unwrap();
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].scene_count, 4, "新卡应该并入同一条线索");
-        assert!(threads[0].summary.contains("11-07"), "{}", threads[0].summary);
+        assert!(
+            threads[0].summary.contains(mmdd(&late)),
+            "{}",
+            threads[0].summary
+        );
     }
 
     #[test]
