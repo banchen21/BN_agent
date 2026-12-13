@@ -664,7 +664,10 @@ fn send_generated_in(staging: &Path, args: &serde_json::Value, peer: Option<&str
     };
     let src = match staged_file(staging, &job_id) {
         Some(p) => p,
-        None => return ToolResult::err(&format!("暂存区没有任务 {job_id} 的图。")),
+        None => return ToolResult::err(&format!(
+            "暂存区没有任务 {job_id} 的图。不要猜任务号、也不要拿旧任务号发图；\
+             先重新调用 comfyui_generate_image，等生图完成消息里给出新的 job_id 再发。"
+        )),
     };
     let bytes = match std::fs::read(&src) {
         Ok(b) => b,
@@ -1127,7 +1130,12 @@ mod tests {
             captions["yueyue_gen_jobA.png"].text,
             "她刚画的一张"
         );
-        assert!(saved.content.contains("send_photo(index=2)"), "{}", saved.content);
+        assert!(saved.content.contains("idx=2"), "{}", saved.content);
+        assert!(
+            saved.content.contains("直接用 send_generated"),
+            "{}",
+            saved.content
+        );
 
         let sent = send_generated_in(
             staging.path(),

@@ -1273,9 +1273,12 @@ async fn run_chat_inner(
              image_indices=[1]。\
              对方说「没拍好」「重拍」「这张不行」时，必须立刻重新调用 comfyui_generate_image \
              画一张新的（按上一张的服装/场景/姿势调整），不要只在文字里答应重拍。\
-             不要只在文字里说「我穿上了」「你等着」「画好了」——那等于没做。\
+             对方追问「图呢」「画好了吗」「还没画好吗」时，也不是让你解释，\
+             而是立刻重新调用 comfyui_generate_image 把图补出来；上一张画失败了更要直接重画。\
+             不要只在文字里说「我穿上了」「你等着」「在画了」「画好了」——那等于没做。\
              图是异步画的：先回一句短的，画完会先给你自己看；你确认画面没问题，\
-             再用 send_generated 发给他，不满意就重画。"
+             再用 send_generated 发给他，不满意就重画。\
+             只有生图成功消息里给出的 job_id 才能用；没有 job_id 时不要猜、不要拿旧任务号发图。"
                 .to_string()
                 + &cached_line
         } else {
@@ -1869,15 +1872,56 @@ fn wants_old_photo(message: &str) -> bool {
 
 /// 用户在要一张新的照片/自拍（现画），而不是翻旧照。
 fn wants_new_photo(message: &str) -> bool {
-    const HINTS: [&str; 28] = [
+    const HINTS: [&str; 45] = [
         "看照片", "看看照片", "看下照片", "看一下照片", "看你的照片", "看看你的照片",
         "照片呢", "发张照片", "发个照片", "发一张照片", "来张照片", "来一张照片",
-        "自拍", "看看你", "让我看看你", "看你一眼", "现在的样子", "现拍", "拍一张",
-        "拍张", "画一张", "画张", "长什么样",
+        "自拍", "看看你", "让我看看你", "让我看你", "想看你", "看看你现在", "看你一眼",
+        "现在的样子", "现拍", "拍一张", "拍张", "画一张", "画张", "长什么样",
+        "看图", "想看图", "看看图", "看下图", "发张图", "发个图", "发一张图", "来张图",
+        "来一张图", "发我看看", "发来看看", "给我看看你", "拍给我看", "画给我看",
         "selfie", "send me a photo", "send a pic", "photo of you", "show me you",
     ];
     let lower = message.to_ascii_lowercase();
     HINTS.iter().any(|h| lower.contains(&h.to_ascii_lowercase()))
+}
+
+/// 用户在追问「刚才那张图」：图呢、画好了吗、还没画好吗。
+///
+/// 这类话不带「照片/自拍」这类名词，以前的意图表全漏掉，模型就只回一句
+/// 「在弄了/网络卡了一下」却一次工具都不调（2026-12-13 实测：用户问
+/// 「你弄的图呢」，模型承诺重画，但整轮没有任何 tool_call，最后什么都没发）。
+/// 只要不是在问截图/相册旧照，就当成「继续把图给我」，强制重新生图。
+fn wants_pending_photo(message: &str) -> bool {
+    // 截图/录屏说的是手机屏幕，不是她的照片。
+    if ["截图", "截屏", "录屏", "屏幕", "这个图", "这图", "图里", "图中"]
+        .iter()
+        .any(|h| message.contains(h))
+    {
+        return false;
+    }
+    // 「还没画好/画好了吗」是在催上一张，明确到不需要再看别的词。
+    const STRONG: [&str; 11] = [
+        "图还没", "还没画好", "画好了吗", "画好了没", "画好没", "还没画", "拍好了吗",
+        "拍好了没", "拍好没", "还没拍", "弄好了吗",
+    ];
+    if STRONG.iter().any(|h| message.contains(h)) {
+        return true;
+    }
+    // 其余「图呢/照片呢」先让位给「相册/上次/以前」这类旧照语境。
+    if [
+        "相册", "以前", "上次", "之前", "旧照", "老照片", "拍过", "存过", "存的",
+        "收藏", "翻翻", "翻一下", "找一张",
+    ]
+    .iter()
+    .any(|h| message.contains(h))
+    {
+        return false;
+    }
+    const WEAK: [&str; 13] = [
+        "图呢", "照片呢", "弄好没", "你弄的图", "你画的图", "刚才的图",
+        "刚才那张图", "这张图呢", "发我看看", "让我看看图", "看看图", "想看图", "看图",
+    ];
+    WEAK.iter().any(|h| message.contains(h))
 }
 
 /// 用户发来衣服图/描述，要求「穿这个/换装/试穿」。
@@ -1926,6 +1970,11 @@ fn wants_photo_edit(message: &str) -> bool {
 fn forced_image_tool(message: &str, has_image: bool) -> Option<&'static str> {
     // 重拍优先于「旧照」：哪怕句子里带「上次那张」，意思也是重画一张新的。
     if wants_retake(message) {
+        return Some("comfyui_generate_image");
+    }
+    // 追问刚才那张图（「图呢」「画好了吗」）同样要继续画，不能只靠模型自觉。
+    // 放在旧照判断之前：上一张没画成时用户追问，重点是把图补出来，不是翻相册。
+    if wants_pending_photo(message) {
         return Some("comfyui_generate_image");
     }
     if wants_old_photo(message) {
@@ -3239,7 +3288,8 @@ mod tests {
         attach_current_image_to_image_tool, build_health_json, cached_user_images_prompt,
         check_api_key, clamp_history_limit, forced_image_tool, normalize_image_tool_args,
         normalize_peer_id, truncate_chars, wants_new_photo, wants_old_photo, wants_outfit,
-        wants_photo_edit, wants_retake, AgentPresence, CachedUserImage, PRESENCE_FAILURE_LIMIT,
+        wants_pending_photo, wants_photo_edit, wants_retake, AgentPresence, CachedUserImage,
+        PRESENCE_FAILURE_LIMIT,
     };
 
     #[test]
@@ -3394,6 +3444,65 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn casual_view_request_is_forced_to_generate() {
+        // 2026-12-13 真实翻车句：模型答应「这就给你拍」，但整轮没调工具。
+        for text in [
+            "宝宝，让我看你，看着更有感觉",
+            "想看你",
+            "让我看看你现在的样子",
+            "发张图给我",
+            "发我看看",
+            "画给我看",
+        ] {
+            assert!(wants_new_photo(text), "{text}");
+            assert_eq!(
+                forced_image_tool(text, false),
+                Some("comfyui_generate_image"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn follow_up_about_pending_photo_retries_generation() {
+        // 生图失败/没画完后用户追问，必须重新调工具，而不是只用文字解释。
+        for text in [
+            "你弄的图呢",
+            "图呢",
+            "画好了吗",
+            "还没画好吗",
+            "图还没出来？",
+            "拍好了没",
+            "弄好了吗",
+            "刚才那张图呢",
+        ] {
+            assert!(wants_pending_photo(text), "{text}");
+            assert_eq!(
+                forced_image_tool(text, false),
+                Some("comfyui_generate_image"),
+                "{text}"
+            );
+        }
+        // 截图/屏幕和相册旧照不能被当成「重新画一张」。
+        for text in [
+            "截图呢",
+            "手机屏幕的截图发我看看",
+            "相册里那张图呢",
+            "以前的旧照呢",
+            "上次那张照片呢",
+        ] {
+            assert!(!wants_pending_photo(text), "{text}");
+        }
+        assert_eq!(forced_image_tool("相册里那张图呢", false), None);
+        assert_eq!(forced_image_tool("上次那张照片呢", false), None);
+        // 「还没画好」这类催图句即使带「上次」也说明上一张没画成，要继续画。
+        assert_eq!(
+            forced_image_tool("上次那张还没画好吗", false),
+            Some("comfyui_generate_image")
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Runtime;
 
 const EVENT_TOPIC: &str = "image.gen.complete";
@@ -768,6 +768,23 @@ fn ensure_reference_limit(count: usize, max_reference_images: u32) -> Result<(),
 
 /// 后台跑完一轮生成：把图放进暂存区，并发布带 `job_id` / `peer_id` 的完成事件。
 /// 主程序订阅后会开「带图自检」回合，由 Agent 亲眼看过再决定存相册 / 发图 / 重画。
+/// 生成失败是不是「ComfyUI 暂时连不上」这类可重试错误。
+///
+/// 2026-12-13 本地实测：ComfyUI 重启的几十秒里，`/history` 和 `/upload/image`
+/// 直接 connection refused，插件一次就判死，用户等半天一张图都没有。
+/// 这类错误重跑一次通常就好了；参数错误、超时、ComfyUI 执行失败不重试，
+/// 免得把真正的失败拖成十几分钟。
+fn is_transient_generation_error(err: &str) -> bool {
+    const HINTS: [&str; 5] = [
+        "无法连接 ComfyUI",
+        "error sending request",
+        "connection refused",
+        "Connection refused",
+        "连接被拒绝",
+    ];
+    HINTS.iter().any(|hint| err.contains(hint))
+}
+
 fn run_generation_async(
     state: Arc<SharedState>,
     mode: Mode,
@@ -777,7 +794,26 @@ fn run_generation_async(
     reference_names: Vec<String>,
 ) {
     let prompt = request.prompt.clone();
-    let outcome = state.runtime.block_on(state.engine.generate(mode, &request));
+    // 连接类错误自动重试 2 次（3s、6s 退避），覆盖 ComfyUI 重启/瞬断。
+    const MAX_ATTEMPTS: usize = 3;
+    let mut attempt = 0;
+    let outcome = loop {
+        attempt += 1;
+        match state.runtime.block_on(state.engine.generate(mode, &request)) {
+            Ok(artifact) => break Ok(artifact),
+            Err(e) if attempt < MAX_ATTEMPTS && is_transient_generation_error(&e) => {
+                state.logger.warn(format!(
+                    "{} 第 {} 次连接失败，{} 秒后重试：{}",
+                    mode.as_str(),
+                    attempt,
+                    attempt * 3,
+                    e
+                ));
+                std::thread::sleep(Duration::from_secs((attempt * 3) as u64));
+            }
+            Err(e) => break Err(e),
+        }
+    };
     match outcome {
         Ok(artifact) => {
             let staging = staging_dir();
@@ -1080,6 +1116,20 @@ pub extern "C" fn plugin_destroy(_plugin: Box<dyn Plugin>) {}
 mod tests {
     use super::*;
     use plugin_interface::config::merge_with_defaults;
+
+    #[test]
+    fn transient_connection_errors_are_retried() {
+        assert!(is_transient_generation_error(
+            "查询生成状态失败：error sending request for url (http://127.0.0.1:8188/history/x)"
+        ));
+        assert!(is_transient_generation_error(
+            "上传参考图失败（无法连接 ComfyUI）：error sending request"
+        ));
+        // 参数错误 / 超时 / ComfyUI 执行失败不重试，避免把真正的失败拖长。
+        assert!(!is_transient_generation_error("提示词不能为空"));
+        assert!(!is_transient_generation_error("等待生成结果超时（900 秒）"));
+        assert!(!is_transient_generation_error("ComfyUI 执行失败：node error"));
+    }
 
     #[test]
     fn config_schema_json_covers_all_fields() {
