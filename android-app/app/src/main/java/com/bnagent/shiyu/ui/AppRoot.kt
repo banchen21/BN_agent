@@ -1,11 +1,8 @@
 package com.bnagent.shiyu.ui
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.provider.Settings
 import android.view.WindowManager
-import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -55,6 +52,7 @@ import com.bnagent.shiyu.data.LocalAppContainer
 import com.bnagent.shiyu.data.StockMedia
 import com.bnagent.shiyu.data.call.CallManager
 import com.bnagent.shiyu.data.call.formatCallDuration
+import com.bnagent.shiyu.data.repository.ConversationRepository
 import com.bnagent.shiyu.ui.call.CallFloatingOverlay
 import com.bnagent.shiyu.ui.call.CallFloatingService
 import com.bnagent.shiyu.ui.call.PendingCallOpen
@@ -73,7 +71,9 @@ import com.bnagent.shiyu.ui.theme.ApplySystemBarAppearance
 import com.bnagent.shiyu.ui.theme.ShiYuCallColors
 import com.bnagent.shiyu.ui.theme.ShiYuTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive as coroutineActive
 import kotlinx.coroutines.launch
 
@@ -94,16 +94,26 @@ fun ShiYuApp() {
     val settings = ShiYuTheme.settings
 
     // tabbar 未读总数 = 所有非静音会话未读之和（设计规格 3.2 / 5.4）。
+    // 注意不要在这里订阅：它一变整个 App（含 NavHost）都要重组，
+    // 改成由 MainTabBar 自己去读，重组范围收在那一条 tabbar 里。
     val container = LocalAppContainer.current
-    val unreadCount by container.conversationRepository.unreadTotal
-        .collectAsStateWithLifecycle(initialValue = 0)
+    val repository = container.conversationRepository
+    // 消息提醒（震动 / 提示音）：配置在「我 → 通知」里，见 MessageNotifier。
+    val notifier = remember(container) {
+        com.bnagent.shiyu.data.local.MessageNotifier(container.applicationContext)
+    }
 
     // 最小化后的通话：离开通话页仍在进行，用顶部悬浮条提示并可一键返回。
     val callManager = container.callManager
-    val callState by callManager.uiState.collectAsStateWithLifecycle()
-    val callConversation by remember(callState.conversationId) {
-        container.conversationRepository.conversation(callState.conversationId)
-    }.collectAsStateWithLifecycle(initialValue = null)
+    // 只订阅「是否在通话 / 是否已接通」这两个布尔量。
+    // 直接订阅整个 CallUiState 时，它每秒都在跳 elapsedSeconds，
+    // 于是整个 App 连同 NavHost 每秒重组一次 —— 通话中全局掉帧的根源。
+    val callActive by remember(callManager) {
+        callManager.uiState.map { it.isActive }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+    val callConnected by remember(callManager) {
+        callManager.uiState.map { it.connected }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
 
     // Agent 主动来电：本地没有推送通道，前台每 4s 轮询一次（通话中/来电弹窗期间暂停）。
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -130,9 +140,59 @@ fun ShiYuApp() {
         }
     }
 
+    // Agent 主动开口说的话：手机没有推送通道，只能前台轮询 `GET /api/chat/pending`
+    // （服务端取走即删，所以拿到就落库）。用路由判断「用户是否正看着这个会话」：
+    // 看着就不加未读，没看着才让 tabbar 徽标亮起来。
+    var activeChatId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(route, backStackEntry) {
+        activeChatId = if (route == ShiYuRoutes.CHAT) {
+            backStackEntry?.arguments?.getString("id")
+        } else {
+            null
+        }
+        android.util.Log.d("ShiYuProactive", "activeChatId=$activeChatId (route=$route)")
+        // 进了某个会话就把还在响的提示音掐掉（用户已经在看了）。
+        if (activeChatId != null) notifier.stop()
+    }
+    LaunchedEffect(lifecycleOwner, repository) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (coroutineActive) {
+                val delivered = runCatching {
+                    repository.drainProactiveMessages(activeChatId)
+                }.getOrDefault(0)
+                if (delivered > 0) {
+                    android.util.Log.d(
+                        "ShiYuProactive",
+                        "drained $delivered message(s), activeChatId=$activeChatId",
+                    )
+                    // 正在看这个会话就不打扰；否则按用户配置震一下 + 响提示音。
+                    val prefs = runCatching {
+                        container.settingsRepository.currentNotificationPrefs()
+                    }.getOrNull()
+                    if (prefs != null) {
+                        if (activeChatId == null) notifier.notifyIncoming(prefs) else notifier.stop()
+                    }
+                }
+                delay(PROACTIVE_POLL_MS)
+            }
+        }
+    }
+
+    // Agent 在线状态：绿点不再是写死的，前台每 10s 用后端真实信号刷新一次
+    // （模型通道是否就绪 + 最近有没有连续失败），会话列表 / 通讯录 / 聊天头部一起跟着变。
+    LaunchedEffect(lifecycleOwner, repository) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (coroutineActive) {
+                runCatching { repository.refreshPresence() }
+                delay(PRESENCE_POLL_MS)
+            }
+        }
+    }
+
     val isCallRoute = route?.startsWith(ShiYuRoutes.CALL_PREFIX) == true
-    // 悬浮条只在「通话已接通且不在通话页」时出现：呼出/接通中不应该弹出来。
-    val showMiniCall = callState.connected && !isCallRoute
+    // 离开通话页但通话仍在（含呼出中的「正在接通…」）：用顶部悬浮条承接，
+    // 点悬浮条回通话页、点红色按钮挂断 —— 微信的最小化手感。
+    val showMiniCall = callActive && !isCallRoute
 
     // App 在前台时用内置悬浮条；离开 App（退到桌面/其他应用）时改由系统级浮窗承接通话。
     val overlayContext = LocalContext.current.applicationContext
@@ -150,79 +210,47 @@ fun ShiYuApp() {
         appLifecycle.addObserver(observer)
         onDispose { appLifecycle.removeObserver(observer) }
     }
-    var pendingOverlayGrant by remember { mutableStateOf(false) }
-    val showOverlay: () -> Unit = {
-        if (Settings.canDrawOverlays(overlayContext)) {
-            CallFloatingService.launch(overlayContext)
+    // 前台服务只在「已接通」后启用：保住麦克风/摄像头不被系统掐断，并挂一条进行中通知。
+    // 注意它不再顺带创建任何窗口 —— 之前每通电话都会在通话页上再叠一层系统浮窗，
+    // 视频通话「一进去就看到两个小窗」和页面掉帧都是这么来的。
+    DisposableEffect(callConnected) {
+        if (callConnected) {
+            runCatching { CallFloatingService.launch(overlayContext) }
             CallFloatingService.isRunning = true
         } else {
-            Toast.makeText(overlayContext, "请允许拾语显示在其他应用上层", Toast.LENGTH_LONG).show()
-            pendingOverlayGrant = true
-            runCatching {
-                overlayContext.startActivity(
-                    Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:${overlayContext.packageName}"),
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            }
+            runCatching { CallFloatingService.stop(overlayContext) }
+            CallFloatingService.isRunning = false
         }
-    }
-    val hideOverlay: () -> Unit = {
-        CallFloatingService.stop(overlayContext)
-        CallFloatingService.isRunning = false
-    }
-    // 系统浮窗与前台服务都只在「已接通」后才启用：呼出/接通中不建任何额外窗口，
-    // 否则它会在通话页上叠一层，既挡住 PiP 又拖慢渲染。
-    DisposableEffect(callState.connected) {
-        if (callState.connected) showOverlay() else hideOverlay()
         onDispose { }
     }
-    LaunchedEffect(callState.connected, appActive) {
-        if (!callState.connected) return@LaunchedEffect
-        if (appActive) {
-            // 从后台回到 App（或从授权页返回）：收起系统浮窗，用内置悬浮条。
+    // 系统浮窗只在「App 不在前台 + 已接通」时出现；App 一回到前台立刻收起，
+    // 免得它压在通话页的小窗上（这是「两个小窗」的另一个来源）。
+    LaunchedEffect(callConnected, appActive) {
+        if (appActive || !callConnected) {
             CallFloatingOverlay.hide()
-        } else {
-            // 退到桌面/其他应用：显示系统浮窗（未授权时提示一次）。
-            if (Settings.canDrawOverlays(overlayContext)) {
-                CallFloatingOverlay.show(
-                    context = overlayContext,
-                    windowManager = overlayContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager,
-                    manager = callManager,
-                    conversation = container.conversationRepository,
-                )
-            } else if (pendingOverlayGrant) {
-                pendingOverlayGrant = false
-            }
+            return@LaunchedEffect
+        }
+        if (Settings.canDrawOverlays(overlayContext)) {
+            CallFloatingOverlay.show(
+                context = overlayContext,
+                windowManager = overlayContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager,
+                manager = callManager,
+                conversation = repository,
+            )
         }
     }
-    // 从浮窗/通知回来：直接跳到通话页。
-    LaunchedEffect(Unit) {
-        PendingCallOpen.consume()?.takeIf { it.isNotBlank() }?.let { id ->
-            val video = callManager.uiState.value.video
-            navController.navigate(callRouteFor(id, video)) { launchSingleTop = true }
-        }
-    }
-    // 通话进行中回到 App 时统一落在通话页：避免通话页与聊天页同时在栈上，互相误触发。
-    val inCallConversation = if (callState.isActive) callState.conversationId else null
-    LaunchedEffect(inCallConversation, route, appActive) {
-        val id = inCallConversation ?: return@LaunchedEffect
-        if (!appActive || route.isNullOrEmpty()) return@LaunchedEffect
-        if (route.startsWith(ShiYuRoutes.CALL_PREFIX)) return@LaunchedEffect
-        navController.navigate(callRouteFor(id, callState.video)) {
-            launchSingleTop = true
-        }
-    }
-    // 兜底：App 在前台时，系统浮窗一律收起（避免和 App 内小窗叠在一起）。
-    LaunchedEffect(appActive, route, callState.video, callState.connected) {
-        if (appActive) CallFloatingOverlay.hideIfShown()
-    }
-    // 从授权页回来：若用户已允许浮窗，再补开服务。
+    // 只在「从后台回到前台」这一下把通话页落到最上层。
+    // 应用内最小化走 popBackStack，走不到这里 —— 否则每次最小化都会被立刻弹回通话页，
+    // 表现就是「点了最小化，浮窗没出来，页面只闪了一下」。
     LaunchedEffect(appActive) {
-        if (appActive && pendingOverlayGrant && Settings.canDrawOverlays(overlayContext)) {
-            if (callState.isActive) showOverlay()
-            pendingOverlayGrant = false
+        if (!appActive) return@LaunchedEffect
+        PendingCallOpen.consume()
+        val current = navController.currentBackStackEntry?.destination?.route
+        val call = callManager.uiState.value
+        if (call.isActive && current?.startsWith(ShiYuRoutes.CALL_PREFIX) != true) {
+            navController.navigate(callRouteFor(call.conversationId, call.video)) {
+                launchSingleTop = true
+            }
         }
     }
     val showTabBar = route == ShiYuRoutes.CHATS ||
@@ -264,29 +292,22 @@ fun ShiYuApp() {
                     ShiYuNavHost(navController = navController)
                 }
                 if (showTabBar) {
-                    ShiYuTabBar(
+                    MainTabBar(
                         selected = selectedTab,
                         onSelect = { tab -> navController.navigateToTab(tab) },
-                        // 非静音会话未读总和；0 时徽标自动隐藏，>99 显示 99+（由 TabBadge 处理）。
-                        unreadCount = unreadCount,
                     )
                 }
             }
             if (showMiniCall) {
-                MiniCallBar(
-                    state = callState,
-                    name = callConversation?.name.orEmpty(),
-                    avatar = callConversation?.avatar.orEmpty(),
-                    onOpen = {
-                        val route = if (callState.video) {
-                            ShiYuRoutes.callVideo(callState.conversationId)
-                        } else {
-                            ShiYuRoutes.callVoice(callState.conversationId)
+                MiniCallBarHost(
+                    callManager = callManager,
+                    repository = repository,
+                    onOpen = { conversationId, video ->
+                        navController.navigate(callRouteFor(conversationId, video)) {
+                            launchSingleTop = true
                         }
-                        navController.navigate(route) { launchSingleTop = true }
                     },
-                    onHangup = {
-                        val result = callManager.endCall()
+                    onHangup = { result ->
                         toastState.show(
                             if (result.connected) {
                                 "通话结束 · ${formatCallDuration(result.elapsedSeconds)}"
@@ -340,6 +361,51 @@ private fun NavHostController.navigateToTab(tab: MainTab) {
 }
 
 /**
+ * 底部 tabbar。未读徽标流只在这个小组件里订阅：
+ * 放在 ShiYuApp 里订阅会让「任何会话未读数变化」都重组整个 App（含 NavHost）。
+ */
+@Composable
+private fun MainTabBar(selected: MainTab, onSelect: (MainTab) -> Unit) {
+    val repository = LocalAppContainer.current.conversationRepository
+    val unreadCount by repository.unreadTotal
+        .collectAsStateWithLifecycle(initialValue = 0)
+    ShiYuTabBar(
+        selected = selected,
+        onSelect = onSelect,
+        // 非静音会话未读总和；0 时徽标自动隐藏，>99 显示 99+（由 TabBadge 处理）。
+        unreadCount = unreadCount,
+    )
+}
+
+/**
+ * 最小化通话悬浮条的宿主。
+ *
+ * 通话状态每秒都在变（计时），必须只让这条悬浮条重组，
+ * 不能把 `uiState` 提到 AppRoot 顶层 —— 那会让整个导航树跟着每秒重组。
+ */
+@Composable
+private fun MiniCallBarHost(
+    callManager: CallManager,
+    repository: ConversationRepository,
+    onOpen: (String, Boolean) -> Unit,
+    onHangup: (CallManager.CallResult) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val state by callManager.uiState.collectAsStateWithLifecycle()
+    val conversation by remember(state.conversationId) {
+        repository.conversation(state.conversationId)
+    }.collectAsStateWithLifecycle(initialValue = null)
+    MiniCallBar(
+        state = state,
+        name = conversation?.name.orEmpty(),
+        avatar = conversation?.avatar.orEmpty(),
+        onOpen = { onOpen(state.conversationId, state.video) },
+        onHangup = { onHangup(callManager.endCall()) },
+        modifier = modifier,
+    )
+}
+
+/**
  * 最小化通话悬浮条：通话进行中且不在通话页时显示在顶部；
  * 整条可点（返回通话页），右侧红色按钮直接挂断。
  */
@@ -367,7 +433,7 @@ private fun MiniCallBar(
         Avatar(
             name = name,
             size = 28.dp,
-            model = StockMedia.drawableFor(avatar),
+            model = StockMedia.conversationAvatarModel(avatar),
             circle = true,
         )
         Column {
@@ -413,6 +479,12 @@ private val MiniCallStatusColor = Color(0xFFC9D3D7)
 
 private const val INCOMING_POLL_MS = 4_000L
 
+/** 主动消息轮询间隔。比来电慢得多：她主动说话本来就稀疏，15s 足够接近即时。 */
+private const val PROACTIVE_POLL_MS = 15_000L
+
+/** 在线状态轮询间隔：绿点是「现在能不能收到回复」，比主动消息更值得快一点。 */
+private const val PRESENCE_POLL_MS = 10_000L
+
 /** Agent 来电全屏页：接听 / 拒绝。 */
 @Composable
 private fun IncomingCallScreen(
@@ -423,6 +495,45 @@ private fun IncomingCallScreen(
     onDecline: () -> Unit,
 ) {
     val isVideo = invite.mediaType.equals("video", ignoreCase = true)
+    // 来电必须听得见：以前的来电界面是静音的，手机放在桌上根本注意不到。
+    val context = LocalContext.current
+    DisposableEffect(invite.room) {
+        val ringtone = runCatching {
+            android.media.RingtoneManager.getRingtone(
+                context,
+                android.media.RingtoneManager.getDefaultUri(
+                    android.media.RingtoneManager.TYPE_RINGTONE,
+                ),
+            )
+        }.getOrNull()
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                ringtone?.isLooping = true
+            }
+            ringtone?.play()
+        }
+        val vibrator = runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as android.os.VibratorManager)
+                    .defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            }
+        }.getOrNull()
+        runCatching {
+            vibrator?.vibrate(
+                android.os.VibrationEffect.createWaveform(
+                    longArrayOf(0, 700, 500, 700, 1400),
+                    0,
+                ),
+            )
+        }
+        onDispose {
+            runCatching { ringtone?.stop() }
+            runCatching { vibrator?.cancel() }
+        }
+    }
     BackHandler(onBack = onDecline)
     Box(
         modifier = Modifier
@@ -441,7 +552,7 @@ private fun IncomingCallScreen(
             Avatar(
                 name = name,
                 size = 112.dp,
-                model = StockMedia.drawableFor(avatar),
+                model = StockMedia.conversationAvatarModel(avatar),
                 circle = true,
             )
             Spacer(Modifier.height(20.dp))

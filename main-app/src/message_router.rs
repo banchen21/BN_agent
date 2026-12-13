@@ -148,14 +148,19 @@ impl MessageRouter {
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let strict_target = data
+            .get("strict_target")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         // 4. 确定目标列表
         let channels = self.channels.lock();
-        let targets = resolve_targets(
+        let targets = resolve_targets_strict(
             &requested_source,
             &requested_chat_id,
             &requested_peer_id,
             &channels,
+            strict_target,
         );
         drop(channels);
 
@@ -185,10 +190,19 @@ impl MessageRouter {
         }
 
         if targets.is_empty() {
-            log::warn!(
-                "[MessageRouter] no targets for route.message (source='{}', no known channels)",
-                requested_source
-            );
+            if strict_target {
+                log::warn!(
+                    "[MessageRouter] strict route dropped (source='{}', peer_id={:?}, chat_id={:?})",
+                    requested_source,
+                    requested_peer_id,
+                    requested_chat_id
+                );
+            } else {
+                log::warn!(
+                    "[MessageRouter] no targets for route.message (source='{}', no known channels)",
+                    requested_source
+                );
+            }
         }
     }
 
@@ -232,12 +246,54 @@ impl MessageRouter {
 /// - source 命中注册表 → 定向该通道
 /// - source 未命中但有其他通道 → 回退广播
 /// - 无任何通道 → 用请求里的 chat_id/peer_id 发一个临时目标
+#[cfg(test)]
 fn resolve_targets(
     requested_source: &str,
     requested_chat_id: &Option<String>,
     requested_peer_id: &Option<String>,
     channels: &HashMap<String, ChannelState>,
 ) -> Vec<ChannelState> {
+    resolve_targets_strict(
+        requested_source,
+        requested_chat_id,
+        requested_peer_id,
+        channels,
+        false,
+    )
+}
+
+/// 主动消息必须走严格目标：有明确 source/peer 时绝不广播。
+///
+/// 普通回复保留历史广播兜底；主动开口没有“用户刚发来消息”的上下文，
+/// source 未注册时广播到所有通道会直接造成串台/隐私泄露。
+fn resolve_targets_strict(
+    requested_source: &str,
+    requested_chat_id: &Option<String>,
+    requested_peer_id: &Option<String>,
+    channels: &HashMap<String, ChannelState>,
+    strict_target: bool,
+) -> Vec<ChannelState> {
+    if strict_target {
+        if requested_source.trim().is_empty()
+            || requested_source == "unknown"
+            || requested_peer_id.is_none()
+        {
+            return Vec::new();
+        }
+        let chat_id = requested_chat_id.clone().or_else(|| {
+            requested_peer_id
+                .as_deref()
+                .and_then(|peer| peer.split_once(':'))
+                .map(|(_, id)| id.to_string())
+        });
+        return vec![ChannelState {
+            source: requested_source.to_string(),
+            chat_id,
+            peer_id: requested_peer_id.clone(),
+            updated_at: Instant::now(),
+        }];
+    }
+
     if requested_source.is_empty() || requested_source == "unknown" {
         let all: Vec<ChannelState> = channels.values().cloned().collect();
         if all.is_empty() {
@@ -335,6 +391,32 @@ mod tests {
         let reg = registry(&[ch("telegram", Some("1")), ch("feishu", Some("oc_x"))]);
         // 指定的 wechat 不在注册表 → 回退广播到其他两个
         assert_eq!(resolve_targets("wechat", &None, &None, &reg).len(), 2);
+    }
+
+    #[test]
+    fn strict_unknown_source_never_broadcasts() {
+        let reg = registry(&[ch("telegram", Some("1")), ch("feishu", Some("oc_x"))]);
+        let targets = resolve_targets_strict(
+            "android",
+            &Some("yueyue".to_string()),
+            &Some("android:yueyue".to_string()),
+            &reg,
+            true,
+        );
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].source, "android");
+        assert_eq!(targets[0].chat_id.as_deref(), Some("yueyue"));
+        assert_eq!(targets[0].peer_id.as_deref(), Some("android:yueyue"));
+    }
+
+    #[test]
+    fn strict_route_requires_explicit_peer() {
+        let reg = registry(&[ch("telegram", Some("1"))]);
+        assert!(resolve_targets_strict("telegram", &None, &None, &reg, true).is_empty());
+        assert!(
+            resolve_targets_strict("", &None, &Some("telegram:1".to_string()), &reg, true)
+                .is_empty()
+        );
     }
 
     #[test]

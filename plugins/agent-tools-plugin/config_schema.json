@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "title": "基础 Agent 工具",
+  "description": "文件读写/检索、网页访问、任务清单与受控命令执行",
+  "fields": {
+    "workspace_root": {
+      "type": "string",
+      "default": "",
+      "secret": false,
+      "description": "文件工具和命令执行的工作区根目录；留空使用 AGENT_TOOLS_WORKSPACE 或进程当前目录",
+      "placeholder": "E:/BN_agent"
+    },
+    "shell_enabled": {
+      "type": "bool",
+      "default": false,
+      "secret": false,
+      "description": "是否向 LLM 暴露 run_command；默认关闭。开启后仍限制在工作区内并拦截高危命令"
+    },
+    "shell_timeout_secs": {
+      "type": "int",
+      "default": 120,
+      "min": 1,
+      "max": 600,
+      "secret": false,
+      "description": "单次命令默认超时（秒）"
+    },
+    "command_deny": {
+      "type": "list",
+      "default": [
+        "format ",
+        "diskpart",
+        "shutdown",
+        "reboot",
+        "bcdedit",
+        "reg delete",
+        "reg add",
+        "schtasks",
+        "sc delete",
+        "net user",
+        "runas",
+        "takeown",
+        "icacls",
+        "git push --force",
+        "git reset --hard",
+        "git clean",
+        "rm -rf /",
+        "del /s",
+        "rd /s",
+        "remove-item -recurse",
+        "stop-process",
+        "taskkill"
+      ],
+      "secret": false,
+      "description": "命令中命中这些片段（不区分大小写）时直接拒绝"
+    },
+    "max_read_bytes": {
+      "type": "int",
+      "default": 200000,
+      "min": 1024,
+      "max": 5000000,
+      "secret": false,
+      "description": "read_file 单次读取上限（字节）"
+    },
+    "max_write_bytes": {
+      "type": "int",
+      "default": 2000000,
+      "min": 1024,
+      "max": 10000000,
+      "secret": false,
+      "description": "write_file / edit_file 单次写入上限（字节）"
+    },
+    "max_list_results": {
+      "type": "int",
+      "default": 500,
+      "min": 10,
+      "max": 5000,
+      "secret": false,
+      "description": "list_files 返回条目上限"
+    },
+    "max_grep_results": {
+      "type": "int",
+      "default": 200,
+      "min": 10,
+      "max": 2000,
+      "secret": false,
+      "description": "grep 返回命中上限"
+    },
+    "max_grep_file_bytes": {
+      "type": "int",
+      "default": 2000000,
+      "min": 1024,
+      "max": 20000000,
+      "secret": false,
+      "description": "grep 跳过超过此大小的文件（字节）"
+    },
+    "max_output_chars": {
+      "type": "int",
+      "default": 60000,
+      "min": 1000,
+      "max": 500000,
+      "secret": false,
+      "description": "单个工具结果最多返回的字符数"
+    },
+    "max_command_output_bytes": {
+      "type": "int",
+      "default": 65536,
+      "min": 4096,
+      "max": 1000000,
+      "secret": false,
+      "description": "run_command 分别截取 stdout/stderr 的字节上限"
+    },
+    "web_timeout_secs": {
+      "type": "int",
+      "default": 20,
+      "min": 3,
+      "max": 120,
+      "secret": false,
+      "description": "web_fetch / web_search 默认超时（秒）"
+    },
+    "web_max_bytes": {
+      "type": "int",
+      "default": 2000000,
+      "min": 65536,
+      "max": 10000000,
+      "secret": false,
+      "description": "网页响应最多读取的字节数"
+    },
+    "web_max_chars": {
+      "type": "int",
+      "default": 60000,
+      "min": 1000,
+      "max": 500000,
+      "secret": false,
+      "description": "web_fetch 返回正文的字符上限"
+    },
+    "web_proxy": {
+      "type": "string",
+      "default": "",
+      "secret": false,
+      "description": "网页访问代理，例如 http://127.0.0.1:10808；留空使用系统/环境变量代理",
+      "placeholder": "http://127.0.0.1:10808"
+    },
+    "allow_private_network": {
+      "type": "bool",
+      "default": false,
+      "secret": false,
+      "description": "是否允许 web_fetch 访问 localhost/局域网地址；默认关闭以防 SSRF"
+    },
+    "search_url": {
+      "type": "string",
+      "default": "https://www.bing.com/search",
+      "secret": false,
+      "description": "web_search 搜索页地址；会追加 q 参数。支持 Bing 和 DuckDuckGo HTML 结果",
+      "placeholder": "https://www.bing.com/search"
+    },
+    "todo_path": {
+      "type": "string",
+      "default": "",
+      "secret": false,
+      "description": "todo_write / todo_read 的持久化文件；留空使用 <workspace>/data/agent_tools/todos.json"
+    }
+  }
+}

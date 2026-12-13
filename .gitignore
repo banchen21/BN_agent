@@ -1,6 +1,12 @@
 # ─── Rust ──────────────────────────────────────────────────
 target/
 Cargo.lock
+.docker-stage/
+.docker-target/
+
+# Docker runtime config generated from local secrets
+deploy/docker/runtime/call-livekit-plugin.json
+deploy/docker/port-forward.pid
 
 # ─── IDE / Editor ──────────────────────────────────────────
 .vscode/
@@ -69,6 +75,11 @@ deploy/livekit/livekit.yaml
 
 # ─── QA 验收产物（证据/截图/临时实例） ────────────────────
 qa/
+# 本地工具缓存 / 智能体状态 / 临时截图与探针（保留在磁盘，不入库）
+.cache/
+.workbuddy/
+/tmp_*
+/tools/asset_backup/
 
 # ─── Android（android-app） ────────────────────────────────
 android-app/local.properties
@@ -81,3 +92,9 @@ android-app/app/*.apk
 android-app/.idea/
 android-app/captures/
 android-app/.cxx/
+
+# ─── 本地向量服务（tools/embed-*） ─────────────────────────
+# venv 与模型文件不入库（约 300MB）；脚本与说明保留
+tools/embed-venv/
+tools/models/
+deploy/docker/proxy-bridge.pid

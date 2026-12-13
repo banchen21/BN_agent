@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 拍照交给系统相机：只把 cache 目录下的临时文件以 file:// URI 暴露给它。 -->
+<!-- 聊天文件：files/chat_files 里的真实附件交给系统应用打开（ACTION_VIEW）。 -->
 <paths>
     <cache-path name="photos" path="photos/" />
+    <files-path name="chat_files" path="chat_files/" />
 </paths>

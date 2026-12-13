@@ -35,6 +35,7 @@ from livekit.agents.voice.room_io import AudioInputOptions, RoomOptions
 from livekit.plugins import silero
 
 from bargein import BargeInController, BargeInState
+from attention import AttentionJudge
 from config import SETTINGS
 from frames import FrameStore
 from persona import load_instructions
@@ -153,11 +154,13 @@ async def entrypoint(ctx: JobContext) -> None:
     )
     call_meta = CallMeta()
     bargein_state = BargeInState()
+    judge = AttentionJudge(SETTINGS.attention, bargein_state=bargein_state)
+    logger.info("attention 就绪: %s", judge.stats())
 
     session = AgentSession(
-        stt=stt.StreamAdapter(stt=YueyueSTT(client, call_meta), vad=vad),
+        stt=stt.StreamAdapter(stt=YueyueSTT(client, call_meta, judge=judge), vad=vad),
         vad=vad,
-        llm=YueyueLLM(client, call_meta, vision=vision, frames=frames),
+        llm=YueyueLLM(client, call_meta, vision=vision, frames=frames, judge=judge),
         tts=YueyueTTS(client, bargein=bargein_state, duck_gain=SETTINGS.bargein.duck_gain),
         # 边听边说：TTS 播放期间 VAD/ASR 常开。
         # 框架层只兜底“超长连续说话（默认 >=3s）”；短附和/正常插话由 BargeInController
@@ -247,15 +250,17 @@ async def entrypoint(ctx: JobContext) -> None:
 
     async def _shutdown(reason: str) -> None:
         logger.info(
-            "Agent 退出 room=%s reason=%s video=%s",
+            "Agent 退出 room=%s reason=%s video=%s attention=%s",
             ctx.room.name,
             reason,
             frames.stats,
+            judge.stats(),
         )
         try:
             await session.aclose()
         except Exception as exc:  # noqa: BLE001
             logger.warning("session.aclose 异常: %s", exc)
+        await judge.aclose()
         await frames.aclose()
         await vision.aclose()
         await client.aclose()

@@ -32,9 +32,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,15 +51,19 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.bnagent.shiyu.domain.model.MessageQuote
 import com.bnagent.shiyu.ui.components.ShiYuIcons
 import com.bnagent.shiyu.ui.theme.ShiYuTheme
 import com.bnagent.shiyu.ui.theme.ShiYuType
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
@@ -69,23 +75,41 @@ import kotlin.math.sin
  * - 键盘 Enter 直接发送；发送后清空并保持焦点；
  * - 录音条：取消 / 红点计时 + 波形 / 发送；
  * - 输入区自带 `navigationBarsPadding().imePadding()`（键盘弹出时随之上移）。
+ *
+ * 草稿由本组件自己持有（[rememberSaveable]），只在点发送时通过 [onSendText] 抛出。
+ * 之前草稿放在 ChatScreen：每敲一个字都会让 ChatScreen 重组，连带整片消息列表
+ * （气泡、图片、头像）重新计算，打字明显不跟手。
  */
 @Composable
 fun Composer(
-    text: String,
-    onTextChange: (String) -> Unit,
-    onSend: () -> Unit,
+    onSendText: (String) -> Unit,
     recording: Boolean,
     recordSeconds: Int,
     onOpenAttach: () -> Unit,
     onStartRecording: () -> Unit,
     onCancelRecording: () -> Unit,
     onSendRecording: () -> Unit,
+    /** 长按「回复」后待发送的引用；null = 普通输入。 */
+    replyTo: MessageQuote? = null,
+    onCancelReply: () -> Unit = {},
     modifier: Modifier = Modifier,
     /** false 时由父布局整体上推（聊天页停在最新消息的键盘模式）。 */
     applyImePadding: Boolean = true,
 ) {
     val colors = ShiYuTheme.colors
+    var text by rememberSaveable { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    // 选中「回复」后把焦点交给输入框并显式唤起输入法。
+    // 只 requestFocus 不够：操作菜单是 Dialog，关闭时主窗口刚拿回焦点，
+    // 系统不会自动重新弹出键盘；这里等 Dialog 真正消失后再 show()。
+    LaunchedEffect(replyTo?.messageId, recording) {
+        if (replyTo != null && !recording) {
+            delay(150)
+            runCatching { focusRequester.requestFocus() }
+            keyboard?.show()
+        }
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -101,12 +125,80 @@ fun Composer(
                 onSend = onSendRecording,
             )
         } else {
+            replyTo?.let { quote ->
+                ReplyPreviewBar(quote = quote, onCancel = onCancelReply)
+            }
             ComposerMainRow(
                 text = text,
-                onTextChange = onTextChange,
-                onSend = onSend,
+                onTextChange = { text = it },
+                onSend = {
+                    val draft = text
+                    if (draft.isNotBlank()) {
+                        text = ""
+                        onSendText(draft)
+                    }
+                },
                 onOpenAttach = onOpenAttach,
                 onStartRecording = onStartRecording,
+                focusRequester = focusRequester,
+            )
+        }
+    }
+}
+
+/** 输入区上方的回复预览：左侧强调条 + 「回复 谁」+ 一行摘要 + 关闭。 */
+@Composable
+private fun ReplyPreviewBar(quote: MessageQuote, onCancel: () -> Unit) {
+    val colors = ShiYuTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, top = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height(34.dp)
+                .clip(CircleShape)
+                .background(colors.accent),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = "回复 ${quote.name}",
+                color = colors.accentText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 16.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = quote.text,
+                color = colors.ink3,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Normal,
+                lineHeight = 16.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onCancel),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = ShiYuIcons.Close,
+                contentDescription = "取消回复",
+                tint = colors.ink3,
+                modifier = Modifier.size(16.dp),
             )
         }
     }
@@ -119,8 +211,8 @@ private fun ComposerMainRow(
     onSend: () -> Unit,
     onOpenAttach: () -> Unit,
     onStartRecording: () -> Unit,
+    focusRequester: FocusRequester,
 ) {
-    val focusRequester = remember { FocusRequester() }
     val hasText = text.isNotBlank()
     val submit: () -> Unit = {
         if (hasText) {

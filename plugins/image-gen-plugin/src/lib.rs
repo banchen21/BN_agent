@@ -1,9 +1,14 @@
 //! image-gen-plugin — 本地 SD 生图插件
 //!
-//! 对接 ComfyUI API，支持 TXT2IMG。
-//! 注册 Tool: `generate_image`，LLM 可直接调用。
-//! 生成完成后发布 `image.gen.complete` 事件，IM 插件可订阅发送。
-//! 生图完成后发布 image.gen.complete 事件，IM 插件可订阅发送。
+//! 对接 ComfyUI API，支持 TXT2IMG。注册 Tool: `generate_image`。
+//!
+//! ## 异步生图（v0.2）
+//!
+//! ComfyUI 一轮 30~60s，卡在工具调用里会把整段聊天挂住。现在工具**立即返回任务号**，
+//! 后台线程去跑；画完把图放进暂存区（`AGENT_GEN_STAGING_DIR`，默认
+//! `temp_images/agent_gen/`），再发 `image.gen.complete` 事件（带 job_id / peer_id / base64）。
+//! 主程序订阅这个事件后，会开一轮「带图的自检回合」，让 Agent 亲眼检查画面有没有崩坏，
+//! 再决定 `album_save` / `send_generated` / 重画——不合适的图不会被自动发出去。
 
 use plugin_interface::*;
 use reqwest::Client;
@@ -41,6 +46,23 @@ fn image_gen_output_dir() -> String {
             .to_string_lossy()
             .into_owned()
     })
+}
+
+/// 刚画好、归属未定的图；album-plugin 的 `album_save` / `send_generated` 也读这里。
+fn staging_dir() -> PathBuf {
+    std::env::var("AGENT_GEN_STAGING_DIR").map(PathBuf::from).unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|p| p.join("temp_images").join("agent_gen"))
+            .unwrap_or_else(|_| PathBuf::from("temp_images/agent_gen"))
+    })
+}
+
+fn new_job_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("g{nanos:x}")
 }
 
 fn join_path(dir: &str, filename: &str) -> String {
@@ -183,6 +205,8 @@ fn default_height() -> u64 {
 
 // ── 共享状态 ────────────────────────────────────────────────────
 struct PluginState {
+    /// 生图已改异步，这里保留一个 runtime 让 reqwest 的连接池有运行时可依附。
+    #[allow(dead_code)]
     runtime: Runtime,
     client: Client,
     comfy_url: String,
@@ -203,10 +227,10 @@ impl ImageGenPlugin {
         Self {
             info: PluginInfo {
                 name: "image-gen-plugin".into(),
-                version: "0.1.0".into(),
+                version: "0.2.0".into(),
                 description: "本地 SD 生图插件，通过 ComfyUI API 生成动漫风格图片。LLM 可通过 generate_image 工具调用。生成完成后自动发布 image.gen.complete 事件。".into(),
                 author: "BN_agent".into(),
-                min_host_version: "0.1.0".into(),
+                min_host_version: "0.2.0".into(),
             },
             state: None,
         }
@@ -329,7 +353,11 @@ impl ToolExecutor for GenerateImageTool {
         static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
         DEF.get_or_init(|| ToolDef {
             name: "generate_image".into(),
-            description: "Generate an anime-style image. Describe clothing+scene+pose in English Danbooru tags. The tool returns the saved local file path; after generating you MUST send it to the user by calling the current platform's send tool (tg_send_photo for Telegram, wechat_send_image for WeChat) with that path as the file_path argument. Do not describe the result in text — just send it.".into(),
+            description: "异步生成一张自己的照片（动漫风）。立刻返回任务号，不阻塞当前这轮对话。\
+                 画完后会把原图先给你自己看，由你亲眼检查有没有脸崩／多手多脚／诡异现象，\
+                 再决定：album_save 收进自己的相册、send_generated 直接发给对方但不留档、\
+                 或再调一次本工具重画。不合适的图不要发。\
+                 prompt 用英文 Danbooru 标签写服装+场景+姿势，人物外貌已固定不用写。".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -358,60 +386,137 @@ impl ToolExecutor for GenerateImageTool {
     }
 
     fn execute(&self, args: &serde_json::Value) -> ToolResult {
+        self.execute_with_ctx(args, &ToolContext::default())
+    }
+
+    fn execute_with_ctx(&self, args: &serde_json::Value, ctx: &ToolContext) -> ToolResult {
         let gen_args: GenerateImageArgs = match serde_json::from_value(args.clone()) {
             Ok(a) => a,
             Err(e) => return ToolResult::err(&format!("参数解析失败: {}", e)),
         };
 
-        let state_guard = self.state.lock().unwrap();
-        let state = match state_guard.as_ref() {
-            Some(s) => s,
-            None => return ToolResult::err("插件未初始化"),
+        // 只短暂取一次锁，把需要的句柄拷出来；真正的 ComfyUI 调用放后台线程。
+        let snapshot = {
+            let guard = self.state.lock().unwrap();
+            let Some(s) = guard.as_ref() else {
+                return ToolResult::err("插件未初始化");
+            };
+            (
+                s.client.clone(),
+                s.comfy_url.clone(),
+                s.comfy_output_dir.clone(),
+                s.output_dir.clone(),
+                s.event_bus.clone(),
+            )
         };
+        let (client, comfy_url, comfy_output_dir, output_dir, event_bus) = snapshot;
+        let job_id = new_job_id();
+        let peer_id = ctx.peer_id.clone();
+        let job_for_result = job_id.clone();
+        let (width, height) = (gen_args.width, gen_args.height);
 
-        let filename = match state.runtime.block_on(ImageGenPlugin::generate_image_inner(
-            &state.client,
-            &state.comfy_url,
-            &gen_args,
-        )) {
-            Ok(f) => f,
-            Err(e) => return ToolResult::err(&format!("生成失败: {}", e)),
-        };
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    log::error!("[image-gen-plugin] 无法创建后台 runtime: {e}");
+                    return;
+                }
+            };
+            let filename = match rt.block_on(ImageGenPlugin::generate_image_inner(
+                &client,
+                &comfy_url,
+                &gen_args,
+            )) {
+                Ok(f) => f,
+                Err(e) => {
+                    log::warn!("[image-gen-plugin] 任务 {job_id} 生成失败: {e}");
+                    if let Some(eb) = event_bus.as_ref() {
+                        eb.do_send(Event::new(
+                            "image.gen.failed",
+                            serde_json::json!({
+                                "job_id": job_id, "peer_id": peer_id, "error": e,
+                                "prompt": gen_args.prompt,
+                            }),
+                            "image-gen-plugin",
+                        ));
+                    }
+                    return;
+                }
+            };
 
-        let src = join_path(&state.comfy_output_dir, &filename);
-        let dest_dir = state.output_dir.clone();
-        let full_path = join_path(&dest_dir, &filename);
-        fs::create_dir_all(&dest_dir).ok();
-        if let Err(e) = fs::copy(&src, &full_path) {
-            return ToolResult::err(&format!(
-                "文件拷贝失败 [{}] -> [{}]: {}（请检查 COMFYUI_OUTPUT_DIR 环境变量）",
-                src, full_path, e
-            ));
-        }
-
-        let b64 = match fs::read(&full_path) {
-            Ok(bytes) => base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
-            Err(e) => return ToolResult::err(&format!("读取生成图片失败: {}", e)),
-        };
-
-        if let Some(ref eb) = state.event_bus {
-            eb.do_send(Event::new(
-                "image.gen.complete",
+            // 留一份常规产物，同时把「归属未定」的一版放进暂存区。
+            let src = join_path(&comfy_output_dir, &filename);
+            fs::create_dir_all(&output_dir).ok();
+            let full_path = join_path(&output_dir, &filename);
+            if let Err(e) = fs::copy(&src, &full_path) {
+                log::warn!("[image-gen-plugin] 任务 {job_id} 拷贝失败: {e}");
+                return;
+            }
+            let staging = staging_dir();
+            if let Err(e) = fs::create_dir_all(&staging) {
+                log::warn!("[image-gen-plugin] 暂存区创建失败: {e}");
+                return;
+            }
+            let staged = staging.join(format!("{job_id}.png"));
+            if fs::copy(&full_path, &staged).is_err() {
+                return;
+            }
+            let _ = fs::write(
+                staging.join(format!("{job_id}.json")),
                 serde_json::json!({
-                    "path": full_path.clone(),
-                    "filename": filename,
                     "prompt": gen_args.prompt,
                     "seed": gen_args.seed,
-                    "base64": &b64,
-                    "mime_type": "image/png",
-                }),
-                "image-gen-plugin",
-            ));
-        }
+                    "nsfw": gen_args.nsfw,
+                    "peer_id": peer_id,
+                    "source": full_path,
+                })
+                .to_string(),
+            );
+            let b64 = match fs::read(&staged) {
+                Ok(bytes) => {
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes)
+                }
+                Err(e) => {
+                    log::warn!("[image-gen-plugin] 任务 {job_id} 读取失败: {e}");
+                    return;
+                }
+            };
+            log::info!(
+                "[image-gen-plugin] 任务 {job_id} 完成（{} KB，暂存 {:?}），等待 Agent 自检",
+                b64.len() / 1024,
+                staged
+            );
+            if let Some(eb) = event_bus.as_ref() {
+                eb.do_send(Event::new(
+                    "image.gen.complete",
+                    serde_json::json!({
+                        "job_id": job_id,
+                        "peer_id": peer_id,
+                        "path": staged.to_string_lossy(),
+                        "filename": filename,
+                        "prompt": gen_args.prompt,
+                        "seed": gen_args.seed,
+                        "nsfw": gen_args.nsfw,
+                        "base64": &b64,
+                        "mime_type": "image/png",
+                        "width": gen_args.width,
+                        "height": gen_args.height,
+                    }),
+                    "image-gen-plugin",
+                ));
+            }
+        });
 
         ToolResult::ok(&format!(
-            "图片已生成 ({}x{} seed={})，本地文件路径：{}。请立即调用当前平台的发送图片工具（Telegram 用 tg_send_photo，微信用 wechat_send_image），把该路径作为 file_path 参数发送给用户；不要用文字描述图片内容。",
-            gen_args.width, gen_args.height, gen_args.seed, full_path
+            "已开始画（任务 {job_for_result}，{}x{}）。这是异步的：不用等，先照常把这句话回给对方。\
+             画完会把图先给你自己看，由你亲眼检查有没有崩坏／诡异，再决定 \
+             album_save 收进相册、send_generated 直接发但不留档、或者重画一张；\
+             不合适的就别发。",
+            width, height
         ))
     }
 }

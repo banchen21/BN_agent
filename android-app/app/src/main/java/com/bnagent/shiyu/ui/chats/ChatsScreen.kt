@@ -194,7 +194,7 @@ private fun ConversationRow(conv: Conversation, onClick: () -> Unit) {
         Avatar(
             name = conv.name,
             size = 48.dp,
-            model = StockMedia.drawableFor(conv.avatar),
+            model = StockMedia.conversationAvatarModel(conv.avatar),
             online = conv.online,
         )
         Column(
@@ -428,7 +428,7 @@ private fun NewChatSheet(
                 Avatar(
                     name = conv.name,
                     size = 42.dp,
-                    model = StockMedia.drawableFor(conv.avatar),
+                    model = StockMedia.conversationAvatarModel(conv.avatar),
                     online = conv.online,
                 )
                 Text(

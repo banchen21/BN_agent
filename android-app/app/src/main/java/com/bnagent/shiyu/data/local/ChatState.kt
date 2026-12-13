@@ -4,21 +4,23 @@ import com.bnagent.shiyu.domain.model.Conversation
 import com.bnagent.shiyu.domain.model.Message
 import com.bnagent.shiyu.domain.model.UserProfile
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 /**
- * 会话数据持久化聚合（DataStore 里只存这一个 JSON 字符串）。
+ * 会话数据聚合（DataStore 里只存元数据 JSON）。
  *
- * 演示数据量很小（5 会话、约 20 条消息），整体序列化换来实现简单、
- * 原子读改写与跨会话一致性；后续要接服务端会话时可拆表。
+ * 消息正文由 [ChatStore] 单独写 `chat_messages` 键落盘缓存：服务端
+ * `/api/chat/history` 只有 role/content 文本，图片、语音、通话气泡都恢复不了，
+ * 所以本地缓存才是气泡类型的权威，服务端只在本地为空时兜底。
  *
- * - [conversations] 保持存储顺序（lin/team/chen/zhao/wu）；
- * - [messages] 按会话 id 存消息序列；
+ * - [conversations] 保持存储顺序（lin/team/chen/zhao/wu），含未读、置顶、预览等元数据；
+ * - [messages] 标 [Transient]：不进元数据 JSON，避免同一份消息写两遍；
  * - [orderSeq] 设计稿 5.4 的全局排序序号，初值 5。
  */
 @Serializable
 data class ChatState(
     val conversations: List<Conversation> = emptyList(),
-    val messages: Map<String, List<Message>> = emptyMap(),
+    @Transient val messages: Map<String, List<Message>> = emptyMap(),
     val profile: UserProfile = UserProfile(),
     val orderSeq: Long = 5L,
 ) {

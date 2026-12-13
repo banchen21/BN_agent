@@ -1,0 +1,11 @@
+{
+	admin off
+	auto_https off
+}
+
+:7443 {
+	tls /etc/caddy/tls/server.crt /etc/caddy/tls/server.key
+	encode zstd gzip
+	reverse_proxy livekit:7880
+}
+

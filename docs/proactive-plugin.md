@@ -20,6 +20,7 @@ LLM 仍然可以主动调用工具来安排未来消息：
 | `PROACTIVE_MODE` | `auto` | `auto` 全时段触发；`semi-auto` 仅时间窗口内触发 |
 | `PROACTIVE_TIME_WINDOWS` | `09:00-22:00` | semi-auto 模式的时间窗口 |
 | `PROACTIVE_LOOP_INTERVAL` | `5` | 后台轮询间隔，单位秒 |
+| `PROACTIVE_STATE_PATH` | `data/proactive_state.json` | 定时任务和 peer 计时的落盘路径；重启后恢复 |
 | `PROACTIVE_CHAT_ID` | 自动检测 | 目标会话 ID，留空时从 `user.message` 提取 |
 | `PROACTIVE_SOURCE` | 自动检测 | 消息来源通道，留空时从 `user.message` 提取 |
 | `PROACTIVE_AUTONOMOUS_ENABLED` | `true` | 是否开启空闲后的自主主动触发 |
@@ -107,4 +108,7 @@ autonomous_idle 到点
 
 - 旧 `[SCHEDULE:N]` 标签机制已废弃。
 - proactive-plugin 不保存预写回复文本；最终话术由到期时的 LLM 调用生成。
+- 定时任务和每个 peer 的空闲/退避/每日计数会落盘；进程重启不会丢未到期的提醒。
+- 只有 Pipeline 回报 `proactive.result(status=sent)` 才算真正开口；模型返回 `[NO_PROACTIVE]`、限流或生成失败不会消耗每日额度。
+- 主动消息使用严格定向路由：缺少 `source/peer_id` 时直接丢弃，不会回退成全通道广播。
 - 如果修改 proactive-plugin 的工具定义，需要重新 `cargo build`，确保 `target/debug` 下的插件 DLL 被刷新。

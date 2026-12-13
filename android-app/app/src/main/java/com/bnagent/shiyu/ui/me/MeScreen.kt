@@ -47,9 +47,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.platform.LocalContext
 import com.bnagent.shiyu.data.LocalAppContainer
 import com.bnagent.shiyu.data.StockMedia
 import com.bnagent.shiyu.domain.model.UserProfile
+import com.bnagent.shiyu.domain.model.VibrateStrength
 import com.bnagent.shiyu.ui.components.Avatar
 import com.bnagent.shiyu.ui.components.LargeTitleBar
 import com.bnagent.shiyu.ui.components.LocalToast
@@ -83,8 +85,10 @@ fun MeScreen(
     )
     val profile by viewModel.profile.collectAsStateWithLifecycle()
     val notificationsEnabled by viewModel.notificationsEnabled.collectAsStateWithLifecycle()
+    val notificationPrefs by viewModel.notificationPrefs.collectAsStateWithLifecycle()
     val serverSettings by viewModel.serverSettings.collectAsStateWithLifecycle()
     val cacheBytes by viewModel.cacheBytes.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val settings = ShiYuTheme.settings
     val themeController = ShiYuTheme.controller
     val toast = LocalToast.current
@@ -92,6 +96,35 @@ fun MeScreen(
     var showAbout by remember { mutableStateOf(false) }
     var showEditProfile by remember { mutableStateOf(false) }
     var showClearCache by remember { mutableStateOf(false) }
+
+    // 系统铃声选择器：只取通知音；用户选「静音」时把提示音关掉。
+    val ringtonePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        @Suppress("DEPRECATION")
+        val picked: android.net.Uri? =
+            result.data?.getParcelableExtra(android.media.RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+        if (picked == null) {
+            viewModel.setSoundEnabled(false)
+            toast?.show("提示音已关闭（静音）")
+        } else {
+            viewModel.setSoundUri(picked.toString())
+            viewModel.setSoundEnabled(true)
+            toast?.show("提示音已更新")
+        }
+    }
+    val soundTitle = remember(notificationPrefs.soundUri, notificationPrefs.soundEnabled) {
+        when {
+            !notificationPrefs.soundEnabled -> "关闭"
+            notificationPrefs.soundUri.isBlank() -> "系统默认"
+            else -> runCatching {
+                android.media.RingtoneManager
+                    .getRingtone(context, android.net.Uri.parse(notificationPrefs.soundUri))
+                    ?.getTitle(context)
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "自定义"
+        }
+    }
 
     LaunchedEffect(Unit) { viewModel.refreshCacheSize() }
 
@@ -133,6 +166,78 @@ fun MeScreen(
                     viewModel.setNotificationsEnabled(enabled)
                     toast?.show(if (enabled) "聊天通知已开启" else "聊天通知已关闭")
                 }
+                // 只在她主动开口（后台推来的消息）时提醒；总开关关掉就整组收起。
+                if (notificationsEnabled) {
+                    MenuSwitchRow(
+                        icon = ShiYuIcons.Vibrate,
+                        title = "震动",
+                        checked = notificationPrefs.vibrateEnabled,
+                        divider = notificationPrefs.vibrateEnabled,
+                    ) { enabled ->
+                        viewModel.setVibrateEnabled(enabled)
+                        toast?.show(if (enabled) "已开启震动" else "已关闭震动")
+                    }
+                    if (notificationPrefs.vibrateEnabled) {
+                        MenuRow(
+                            icon = ShiYuIcons.Vibrate,
+                            title = "震动强度",
+                            value = notificationPrefs.vibrateStrength.label,
+                            onClick = {
+                                val next = VibrateStrength.entries[
+                                    (notificationPrefs.vibrateStrength.ordinal + 1) % VibrateStrength.entries.size,
+                                ]
+                                viewModel.setVibrateStrength(next)
+                                toast?.show("震动强度：${next.label}")
+                            },
+                            divider = true,
+                        )
+                    }
+                    MenuSwitchRow(
+                        icon = ShiYuIcons.Music,
+                        title = "提示音",
+                        checked = notificationPrefs.soundEnabled,
+                        divider = notificationPrefs.soundEnabled,
+                    ) { enabled ->
+                        viewModel.setSoundEnabled(enabled)
+                        toast?.show(if (enabled) "已开启提示音" else "已关闭提示音")
+                    }
+                    if (notificationPrefs.soundEnabled) {
+                        MenuRow(
+                            icon = ShiYuIcons.Music,
+                            title = "提示音铃声",
+                            value = soundTitle,
+                            onClick = {
+                                val intent = android.content.Intent(
+                                    android.media.RingtoneManager.ACTION_RINGTONE_PICKER,
+                                ).apply {
+                                    putExtra(
+                                        android.media.RingtoneManager.EXTRA_RINGTONE_TYPE,
+                                        android.media.RingtoneManager.TYPE_NOTIFICATION,
+                                    )
+                                    putExtra(android.media.RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                                    putExtra(android.media.RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
+                                    putExtra(android.media.RingtoneManager.EXTRA_RINGTONE_TITLE, "选择提示音")
+                                    putExtra(
+                                        android.media.RingtoneManager.EXTRA_RINGTONE_EXISTING_URI,
+                                        notificationPrefs.soundUri
+                                            .takeIf { it.isNotBlank() }
+                                            ?.let { android.net.Uri.parse(it) },
+                                    )
+                                }
+                                runCatching { ringtonePicker.launch(intent) }
+                                    .onFailure { toast?.show("这台设备没有铃声选择器") }
+                            },
+                            divider = true,
+                        )
+                    }
+                    MenuRow(
+                        icon = ShiYuIcons.Play,
+                        title = "试听提醒",
+                        value = null,
+                        onClick = { viewModel.previewNotification() },
+                        divider = true,
+                    )
+                }
                 MenuRow(
                     icon = ShiYuIcons.Info,
                     title = "关于拾语",
@@ -154,7 +259,7 @@ fun MeScreen(
                     icon = ShiYuIcons.File,
                     title = "清理缓存",
                     value = formatBytes(cacheBytes),
-                    onClick = { showClearCache = true },
+                    onClick = { viewModel.refreshCacheSize(); showClearCache = true },
                     divider = false,
                 )
             }
@@ -186,7 +291,11 @@ fun MeScreen(
     if (showEditProfile) {
         EditProfileSheet(
             profile = profile,
-            onDismiss = { showEditProfile = false },
+            onDismiss = {
+                // 没保存就退出：清掉这次选过的临时头像文件，保留已保存的那张。
+                viewModel.discardAvatarPicks()
+                showEditProfile = false
+            },
             onPickCustomAvatar = { uri, previous -> viewModel.saveCustomAvatar(uri, previous) },
             onSave = { name, signature, avatar ->
                 viewModel.updateProfile(name, signature, avatar)
@@ -198,7 +307,7 @@ fun MeScreen(
     if (showClearCache) {
         ShiYuConfirmDialog(
             title = "清理缓存？",
-            message = "将删除本地语音文件（${formatBytes(cacheBytes)}），不影响聊天记录与后端数据。",
+            message = "将删除本地语音与聊天图片（${formatBytes(cacheBytes)}），不影响聊天记录、头像与后端数据。",
             confirmLabel = "清理",
             onConfirm = {
                 viewModel.clearCache()
@@ -397,7 +506,7 @@ private fun EditProfileSheet(
     val fixedChoices = listOf("avatar_me", "avatar_lin", "avatar_chen", "avatar_zhao")
     val customChosen = avatar.startsWith("file://")
 
-    // 自定义头像：相册选图后拷进应用私有目录（旧的自定义图会被清掉）。
+    // 自定义头像：相册选图后拷进应用私有目录（保存时才替换，取消则丢弃临时图）。
     val pickAvatar = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             scope.launch { onPickCustomAvatar(uri, avatar)?.let { avatar = it } }

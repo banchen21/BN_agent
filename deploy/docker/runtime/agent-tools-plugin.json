@@ -1,0 +1,7 @@
+{
+  "workspace_root": "/workspace",
+  "shell_enabled": true,
+  "shell_timeout_secs": 120,
+  "allow_private_network": false,
+  "search_url": "https://www.bing.com/search"
+}

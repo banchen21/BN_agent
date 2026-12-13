@@ -63,27 +63,29 @@ class SeedDataTest {
     }
 
     @Test
-    fun `chat state json round trip preserves voice transcript`() {
-        val withMessage = state.copy(
-            messages = mapOf(
-                "yueyue" to listOf(
-                    Message.Voice(
-                        id = "v1",
-                        sender = MessageSender.THEM,
-                        durationSeconds = 6,
-                        filePath = "/tmp/reply.wav",
-                        transcript = "在呢，一直都在。",
-                        time = "09:30",
-                    ),
-                ),
-            ),
+    fun `chat state json round trip keeps metadata and message voice transcript`() {
+        val voice = Message.Voice(
+            id = "v1",
+            sender = MessageSender.THEM,
+            durationSeconds = 6,
+            filePath = "/tmp/reply.wav",
+            transcript = "在呢，一直都在。",
+            time = "09:30",
         )
+        val withMessage = state.copy(messages = mapOf("yueyue" to listOf(voice)))
         val encoded = ShiYuJson.encodeToString(ChatState.serializer(), withMessage)
         val decoded = ShiYuJson.decodeFromString(ChatState.serializer(), encoded)
-        assertEquals(withMessage, decoded)
-        val voice = decoded.messages.getValue("yueyue").single() as Message.Voice
-        assertEquals("在呢，一直都在。", voice.transcript)
-        assertEquals(6, voice.durationSeconds)
+        // ChatState.messages 是 @Transient：聊天记录只留内存，不写进 preferences_pb
+        // （见 ChatStore 的 combine 与 encodeMessages），资料等元数据仍要完整往返。
+        assertEquals(withMessage.copy(messages = emptyMap()), decoded)
+        assertTrue(decoded.messages.isEmpty())
+        // 单条消息自身的序列化仍要保留语音转写（消息缓存 / 服务端历史回填会用到）。
+        val encodedVoice = ShiYuJson.encodeToString(Message.serializer(), voice)
+        val decodedVoice = ShiYuJson.decodeFromString(Message.serializer(), encodedVoice)
+        assertEquals(voice, decodedVoice)
+        val restoredVoice = decodedVoice as Message.Voice
+        assertEquals("在呢，一直都在。", restoredVoice.transcript)
+        assertEquals(6, restoredVoice.durationSeconds)
     }
 
     @Test

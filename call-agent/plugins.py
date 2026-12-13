@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import re
 import time
 import uuid
@@ -32,6 +33,7 @@ from livekit.agents import (
 )
 from livekit.agents.types import NotGivenOr
 
+from attention import BACKCHANNEL, REMEMBER, SILENT, AttentionJudge, wav_stats
 from bargein import BargeInState
 from frames import FrameStore
 from vision import VisionClient, VisionError
@@ -45,6 +47,9 @@ except Exception:  # noqa: BLE001
     _np = None
 
 _ALLOWED_TOOLS = {"look_at_user", "snapshot_view"}
+
+# 附和时直接吐一个短音，不花一次 LLM 生成（延迟 ~TTS 首包）
+_BACKCHANNEL_ACKS = ("嗯", "嗯嗯", "诶", "欸")
 
 
 def _apply_gain(pcm: bytes, gain: float) -> bytes:
@@ -70,6 +75,8 @@ class CallMeta:
 
     emotion: str = ""
     tone: dict = field(default_factory=dict)
+    # 本句只是附和（嗯/哦/对），LLM 不需要真正生成，直接吐一个短音
+    backchannel: bool = False
 
     def update(self, *, emotion: str, tone: dict) -> None:
         if emotion:
@@ -80,7 +87,13 @@ class CallMeta:
 
 # ---------------------------------------------------------------- STT
 class YueyueSTT(stt.STT):
-    def __init__(self, client: YueyueClient, meta: CallMeta) -> None:
+    def __init__(
+        self,
+        client: YueyueClient,
+        meta: CallMeta,
+        *,
+        judge: AttentionJudge | None = None,
+    ) -> None:
         super().__init__(
             capabilities=stt.STTCapabilities(
                 streaming=False,
@@ -90,6 +103,7 @@ class YueyueSTT(stt.STT):
         )
         self._client = client
         self.meta = meta
+        self._judge = judge
 
     @property
     def model(self) -> str:
@@ -119,6 +133,7 @@ class YueyueSTT(stt.STT):
         if not wav:
             return _empty()
 
+        duration, rms_db = wav_stats(wav)
         started = time.perf_counter()
         try:
             result = await self._client.asr(wav)
@@ -131,11 +146,27 @@ class YueyueSTT(stt.STT):
             return _empty()
 
         logger.info(
-            "ASR: %s (emotion=%s, %.2fs)",
+            "ASR: %s (emotion=%s, %.2fs, dur=%.1fs, rms=%.0fdB)",
             result.text,
             result.emotion or "-",
             time.perf_counter() - started,
+            duration,
+            rms_db,
         )
+
+        # 注意力层：先判断这句要不要接（规则，<1ms），再决定是否产生 transcript。
+        # silent / remember 不产生 transcript —— 不是"丢掉"，这句话仍然进环境记忆，
+        # 并由后台 LLM 做语义标注（谁在说、值不值得记住）。
+        if self._judge is not None:
+            decision = await self._judge.decide(result.text, duration=duration, rms_db=rms_db)
+            if decision.action in (SILENT, REMEMBER):
+                self._judge.spawn_observe(result.text, decision, duration=duration)
+                self.meta.backchannel = False
+                return _empty()
+            self.meta.backchannel = decision.action == BACKCHANNEL
+            # 灰区兜底接话的句子交给后台复核：万一接的是电视/旁人，记一笔误接
+            self._judge.spawn_observe(result.text, decision, duration=duration)
+
         return stt.SpeechEvent(
             type=stt.SpeechEventType.FINAL_TRANSCRIPT,
             request_id=request_id,
@@ -259,12 +290,14 @@ class YueyueLLM(llm.LLM):
         *,
         vision: VisionClient | None = None,
         frames: FrameStore | None = None,
+        judge: AttentionJudge | None = None,
     ) -> None:
         super().__init__()
         self.client = client
         self.meta = meta
         self.vision = vision
         self.frames = frames
+        self.judge = judge
 
     @property
     def model(self) -> str:
@@ -351,10 +384,46 @@ class YueyueLLMStream(llm.LLMStream):
             conn_options=conn_options,
         )
 
+    def _ambient_note(self) -> str:
+        """把"漏接的一句"和"值得记住的一句"拼成系统补充，交给 8877 自然取舍。"""
+        judge = getattr(self._llm, "judge", None)
+        if judge is None:
+            return ""
+        parts: list[str] = []
+        recall = judge.take_recall()
+        if recall:
+            parts.append(
+                f"（系统补充：刚才你好像漏听了对方一句“{recall}”，可能就是在叫你。"
+                "如果现在合适，自然地反问一句是不是在叫你；不合适就别提。）"
+            )
+        notable = judge.take_notable()
+        if notable:
+            parts.append(
+                f"（系统补充：你刚才在旁边听到“{notable}”。"
+                "如果和对方这句话有关，可以顺口提一句；无关就不要提。）"
+            )
+        if parts:
+            logger.info("LLM: 环境记忆注入 %d 条", len(parts))
+        return "\n".join(parts)
+
     async def _run(self) -> None:
         tool_result = _pending_tool_output(self._chat_ctx)
         auto_desc: str | None = None
         use_tools = False
+
+        # 只是附和（嗯/哦/对）：直接吐一个短音，不调用 8877 生成，
+        # 也不进对话历史以外的任何链路 —— 这是"听到了"的最轻表达。
+        if self._llm.meta.backchannel:
+            self._llm.meta.backchannel = False
+            ack = random.choice(_BACKCHANNEL_ACKS)
+            logger.info("LLM: 短附和 %r（跳过生成）", ack)
+            self._event_ch.send_nowait(
+                llm.ChatChunk(
+                    id=uuid.uuid4().hex,
+                    delta=llm.ChoiceDelta(role="assistant", content=ack),
+                )
+            )
+            return
 
         if tool_result is not None:
             name, output, user_text = tool_result
@@ -402,6 +471,11 @@ class YueyueLLMStream(llm.LLMStream):
                 if note:
                     prompt = text + note
                     use_tools = True
+
+        # 环境记忆：刚才听过但没接住的话，作为"顺口一提"的素材交给 8877 自己取舍
+        ambient = self._ambient_note()
+        if ambient:
+            prompt = f"{prompt}\n\n{ambient}"
 
         request_id = uuid.uuid4().hex
         logger.info("LLM 输入: %s", prompt[:240].replace("\n", " "))

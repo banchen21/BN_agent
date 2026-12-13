@@ -1,0 +1,80 @@
+name: bn-agent
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.9.10
+    container_name: bn-livekit
+    restart: unless-stopped
+    command: --config /etc/livekit/livekit.yaml
+    volumes:
+      - ../../deploy/livekit/livekit.yaml:/etc/livekit/livekit.yaml:ro
+    ports:
+      - "127.0.0.1:27880:7880"
+      - "127.0.0.1:27881:7881"
+      - "127.0.0.1:17882-17892:7882-7892/udp"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: bn-caddy
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../../deploy/livekit/tls:/etc/caddy/tls:ro
+    ports:
+      - "127.0.0.1:27443:7443"
+    depends_on:
+      - livekit
+
+  main-app:
+    image: bn-main-app:dev
+    container_name: bn-main-app
+    restart: unless-stopped
+    working_dir: /app
+    env_file:
+      - ../../main-app/.env
+    environment:
+      PLUGIN_DIR: /app/plugins
+      PLUGIN_CONFIG_DIR: /app/data/plugin_configs
+      CALL_DEPLOY_DIR: /app/deploy/livekit
+      MEMORY_DB_PATH: /app/data/memory_db/memories.db
+      PERSONA_MEMORY_DIR: /app/data/yueyue/memory
+      PERSONA_PATH: /app/persona.md
+      AGENT_TOOLS_WORKSPACE: /workspace
+      COMFYUI_URL: http://host.docker.internal:8188
+      COMFYUI_OUTPUT_DIR: /comfyui-output
+      MEMORY_EMBED_URL: http://host.docker.internal:8191
+      LLM_BASE_URL: http://host.docker.internal:3425/v1
+      IMAGE_BASE_URL: http://host.docker.internal:3425/v1
+      LLM_MODEL: group/bot-stable
+      IMAGE_MODEL: group/bot-stable
+      HTTP_BIND: 0.0.0.0:18080
+      HTTPS_BIND: 0.0.0.0:18443
+      TLS_CERT: /app/deploy/livekit/tls/server.crt
+      TLS_KEY: /app/deploy/livekit/tls/server.key
+      LIVEKIT_API_URL: http://livekit:7880
+      LIVEKIT_SIGNALING_URL: ws://livekit:7880
+      VOICE_ASR_URL: http://host.docker.internal:8877/api/asr
+      VOICE_TTS_URL: http://host.docker.internal:8877/api/tts
+      BN_BACKEND_URL: http://127.0.0.1:18080
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ../../data:/app/data
+      - ../../logs:/app/logs
+      - ../../:/workspace
+      - ../../persona.md:/app/persona.md:ro
+      - ../../deploy/livekit:/app/deploy/livekit:ro
+      - ./runtime/call-livekit-plugin.json:/app/data/plugin_configs/call-livekit-plugin.json:ro
+      - ./runtime/agent-tools-plugin.json:/app/data/plugin_configs/agent-tools-plugin.json:ro
+      - bn-memory:/app/data/memory_db
+      - D:/banch/ai/ComfyUI/output:/comfyui-output
+    ports:
+      - "127.0.0.1:28080:18080"
+      - "127.0.0.1:28443:18443"
+    depends_on:
+      - livekit
+
+volumes:
+  bn-memory:
+    external: true
+

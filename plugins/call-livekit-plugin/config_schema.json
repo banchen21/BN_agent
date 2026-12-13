@@ -41,7 +41,7 @@
       "options": [
         "yueyue"
       ],
-      "description": "通话开始时 dispatch 的 agent 名称"
+      "description": "内置接话 agent 的名称（只用于展示/兼容字段）"
     },
     "room_prefix": {
       "type": "string",
@@ -117,6 +117,146 @@
       "default": "",
       "secret": true,
       "description": "主后端 API_KEY（与 main-app 的 API_KEY 一致；留空则不带鉴权头）"
+    },
+    "answer_policy": {
+      "type": "select",
+      "default": "hybrid",
+      "options": [
+        "hybrid",
+        "llm",
+        "rules",
+        "auto"
+      ],
+      "description": "谁决定接不接：hybrid=先规则再问模型（默认）；llm=只问模型；rules=只按硬规则；auto=永远接（旧行为）"
+    },
+    "quiet_hours": {
+      "type": "string",
+      "default": "",
+      "description": "免打扰时段（HH:MM-HH:MM，支持跨零点；留空＝不设，默认不设）"
+    },
+    "quiet_audio_allowed": {
+      "type": "bool",
+      "default": true,
+      "description": "免打扰时段仍接语音通话（默认接，只拒视频）"
+    },
+    "quiet_video_allowed": {
+      "type": "bool",
+      "default": false,
+      "description": "免打扰时段是否接视频通话（默认不接）"
+    },
+    "redial_cooldown_secs": {
+      "type": "int",
+      "default": 180,
+      "min": 0,
+      "max": 3600,
+      "description": "被拒接后的冷却窗（秒）：同一人同一类型在窗内再拨，就当手机静音了，只响不接也不回话；0=每次都问她"
+    },
+    "answer_timeout_ms": {
+      "type": "int",
+      "default": 2500,
+      "min": 200,
+      "max": 15000,
+      "description": "等她决定的最长毫秒数；超时一律按接听处理"
+    },
+    "answer_model": {
+      "type": "string",
+      "default": "",
+      "description": "决策用哪个模型（留空＝跟主后端同一个 LLM_MODEL）。决策要快，主模型是推理模型时建议单独指定 flash/小模型"
+    },
+    "ring_min_ms": {
+      "type": "int",
+      "default": 300,
+      "min": 0,
+      "max": 10000,
+      "description": "接听前「响铃」最短毫秒（模拟她拿起手机）"
+    },
+    "ring_max_ms": {
+      "type": "int",
+      "default": 1200,
+      "min": 0,
+      "max": 10000,
+      "description": "接听前「响铃」最长毫秒"
+    },
+    "utc_offset_hours": {
+      "type": "int",
+      "default": 8,
+      "min": -12,
+      "max": 14,
+      "description": "算免打扰时段用的 UTC 偏移（默认东八区）"
+    },
+    "outgoing_ring_secs": {
+      "type": "int",
+      "default": 45,
+      "min": 5,
+      "max": 180,
+      "description": "悦悦主动打给你时等接听的秒数，超时自动挂断"
+    },
+    "voice_fx_enabled": {
+      "type": "bool",
+      "default": true,
+      "description": "声音气息层总开关：气声混入 + 微合唱 + 小房间混响 + 呼吸起伏（关掉就播 TTS 干声）"
+    },
+    "voice_air": {
+      "type": "float",
+      "default": 0.3,
+      "min": 0,
+      "max": 1,
+      "description": "气声混入比（0.25~0.35 有呼吸感，0.5+ 开始糊字）"
+    },
+    "voice_chorus": {
+      "type": "float",
+      "default": 0.22,
+      "min": 0,
+      "max": 0.8,
+      "description": "微合唱湿声比（削 TTS 硬边，贴耳柔软感）"
+    },
+    "voice_reverb": {
+      "type": "float",
+      "default": 0.1,
+      "min": 0,
+      "max": 0.8,
+      "description": "小房间混响湿声比（0.08~0.15 只给空间感）"
+    },
+    "voice_flutter_hz": {
+      "type": "float",
+      "default": 0.85,
+      "min": 0.1,
+      "max": 8,
+      "description": "呼吸起伏频率 Hz（只调制气声，不动人声音量）"
+    },
+    "voice_flutter_depth": {
+      "type": "float",
+      "default": 0.14,
+      "min": 0,
+      "max": 0.9,
+      "description": "呼吸起伏深度"
+    },
+    "voice_gain_db": {
+      "type": "float",
+      "default": -1,
+      "min": -24,
+      "max": 12,
+      "description": "气息层输出增益 dB（气声叠进来会略响，默认 -1）"
+    },
+    "voice_moan_clip": {
+      "type": "string",
+      "default": "",
+      "description": "句尾气息片段 wav 路径（任意采样率都行，自动转 48k；留空=不插）"
+    },
+    "voice_moan_gain": {
+      "type": "float",
+      "default": 1,
+      "min": 0,
+      "max": 3,
+      "description": "气息片段音量（1.0 原样）"
+    },
+    "voice_moan_prob": {
+      "type": "float",
+      "default": 0.35,
+      "min": 0,
+      "max": 1,
+      "description": "每句话尾巴插片的概率（0=不插，1=每句都插）"
     }
   }
 }
+

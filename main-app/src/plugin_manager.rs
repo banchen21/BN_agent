@@ -857,6 +857,23 @@ impl Handler<RefreshSnapshotsForPeer> for PluginManager {
     }
 }
 
+impl Handler<RefreshSnapshotsForQuery> for PluginManager {
+    type Result = ();
+    fn handle(&mut self, msg: RefreshSnapshotsForQuery, _: &mut Self::Context) {
+        let mut snap = self.snapshots.lock();
+        snap.clear();
+        for loaded in self.plugins.values() {
+            // 支持检索的插件按 query 召回；其余走默认实现（等价于 snapshot_for_peer）。
+            if let Some(s) = loaded
+                .instance
+                .snapshot_for_query(&msg.peer_id, &msg.query)
+            {
+                snap.push(s);
+            }
+        }
+    }
+}
+
 // ── ApiRequest ───────────────────────────────────────────────────────────────
 
 impl Handler<ApiRequest> for PluginManager {

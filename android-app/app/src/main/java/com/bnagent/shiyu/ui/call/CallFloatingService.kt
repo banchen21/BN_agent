@@ -81,12 +81,8 @@ class CallFloatingService : Service() {
         startForegroundCompat()
         val app = (application as ShiYuApplication).container
         val manager = app.callManager
-        CallFloatingOverlay.show(
-            context = this,
-            windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager,
-            manager = manager,
-            conversation = app.conversationRepository,
-        )
+        // 注意：这里不创建浮窗。浮窗只在 App 退到后台时由 AppRoot 显式 show()，
+        // 否则 App 在前台时系统浮窗会和通话页里的 PiP 叠在一起。
         manager.subscribeState { state ->
             if (state.isActive) {
                 updateNotification(state.video, state.connected, state.elapsedSeconds)
@@ -372,7 +368,7 @@ private fun FloatingContent(
         if (video && room != null && track != null) {
             FloatTrackView(room = room, track = track!!, modifier = Modifier.fillMaxSize())
         } else {
-            val model = StockMedia.drawableFor(conv?.avatar.orEmpty())
+            val model = StockMedia.conversationAvatarModel(conv?.avatar.orEmpty())
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Avatar(name = name, size = 52.dp, model = model, circle = true)
             }

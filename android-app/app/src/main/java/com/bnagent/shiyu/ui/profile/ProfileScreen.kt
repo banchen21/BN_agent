@@ -1,5 +1,8 @@
 package com.bnagent.shiyu.ui.profile
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +25,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.bnagent.shiyu.data.LocalAppContainer
@@ -41,10 +49,17 @@ import com.bnagent.shiyu.domain.model.handleLine
 import com.bnagent.shiyu.domain.model.profileTags
 import com.bnagent.shiyu.domain.model.remark
 import com.bnagent.shiyu.ui.components.Avatar
+import com.bnagent.shiyu.ui.components.LocalToast
+import com.bnagent.shiyu.ui.components.SheetCancelButton
+import com.bnagent.shiyu.ui.components.SheetDescription
+import com.bnagent.shiyu.ui.components.SheetHandle
+import com.bnagent.shiyu.ui.components.SheetTitle
 import com.bnagent.shiyu.ui.components.ShiYuIcons
+import com.bnagent.shiyu.ui.components.ShiYuSheet
 import com.bnagent.shiyu.ui.components.SmallTitleBar
 import com.bnagent.shiyu.ui.theme.ShiYuTheme
 import com.bnagent.shiyu.ui.theme.ShiYuType
+import kotlinx.coroutines.launch
 
 /**
  * 个人资料（设计规格 4.5）：Hero 卡（头像 / 名字 / 拾语号 / 签名 / 操作按钮）+ 信息组。
@@ -61,10 +76,26 @@ fun ProfileScreen(
 ) {
     val container = LocalAppContainer.current
     val viewModel: ProfileViewModel = viewModel(
-        factory = ProfileViewModel.factory(container.conversationRepository, conversationId),
+        factory = ProfileViewModel.factory(
+            LocalContext.current.applicationContext,
+            container.conversationRepository,
+            conversationId,
+        ),
     )
     val conversation by viewModel.conversation.collectAsStateWithLifecycle()
     val colors = ShiYuTheme.colors
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
+    var showAvatarSheet by remember { mutableStateOf(false) }
+
+    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val saved = viewModel.saveCustomAvatar(uri)
+                toast?.show(if (saved) "Agent 头像已更新" else "头像设置失败")
+            }
+        }
+    }
 
     Column(Modifier.fillMaxSize().background(colors.bg)) {
         SmallTitleBar(title = "个人资料", onBack = onBack)
@@ -88,9 +119,36 @@ fun ProfileScreen(
                     onOpenMessage = onOpenMessage,
                     onVoiceCall = onVoiceCall,
                     onVideoCall = onVideoCall,
+                    onChangeAvatar = { showAvatarSheet = true },
                 )
                 ProfileInfoCard(conversation = current)
             }
+        }
+    }
+
+    if (showAvatarSheet) {
+        conversation?.let { current ->
+            AgentAvatarSheet(
+                conversation = current,
+                onDismiss = { showAvatarSheet = false },
+                onPickImage = {
+                    showAvatarSheet = false
+                    avatarPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                },
+                onReset = {
+                    scope.launch {
+                        val reset = viewModel.resetAvatar()
+                        if (reset) {
+                            showAvatarSheet = false
+                            toast?.show("已恢复默认 Agent 头像")
+                        } else {
+                            toast?.show("恢复默认头像失败")
+                        }
+                    }
+                },
+            )
         }
     }
 }
@@ -103,6 +161,7 @@ private fun ProfileHeroCard(
     onOpenMessage: () -> Unit,
     onVoiceCall: () -> Unit,
     onVideoCall: () -> Unit,
+    onChangeAvatar: () -> Unit,
 ) {
     val colors = ShiYuTheme.colors
     val cardShape = RoundedCornerShape(24.dp)
@@ -118,7 +177,7 @@ private fun ProfileHeroCard(
         Avatar(
             name = conversation.name,
             size = 88.dp,
-            model = StockMedia.drawableFor(conversation.avatar),
+            model = StockMedia.conversationAvatarModel(conversation.avatar),
             online = conversation.online && !conversation.isGroup,
         )
         Text(
@@ -134,6 +193,31 @@ private fun ProfileHeroCard(
             fontSize = 12.sp,
             lineHeight = 17.sp,
         )
+        if (!conversation.isGroup) {
+            Row(
+                modifier = Modifier
+                    .padding(top = 7.dp)
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onChangeAvatar)
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = ShiYuIcons.Camera,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.width(14.dp).height(14.dp),
+                )
+                Text(
+                    text = "更换头像",
+                    color = colors.accent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 16.sp,
+                )
+            }
+        }
         if (!conversation.sign.isNullOrBlank()) {
             Text(
                 text = conversation.sign,
@@ -158,6 +242,98 @@ private fun ProfileHeroCard(
                 SecondaryActionButton(icon = ShiYuIcons.Video, label = "视频", onClick = onVideoCall)
             }
         }
+    }
+}
+
+@Composable
+private fun AgentAvatarSheet(
+    conversation: Conversation,
+    onDismiss: () -> Unit,
+    onPickImage: () -> Unit,
+    onReset: () -> Unit,
+) {
+    val custom = conversation.avatar.startsWith("file://")
+    ShiYuSheet(onDismissRequest = onDismiss) {
+        SheetHandle()
+        SheetTitle("Agent 头像")
+        SheetDescription("只改变这台手机上显示的头像，不会同步到服务端，也不会改变她的生成参考图。")
+        Box(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Avatar(
+                name = conversation.name,
+                size = 88.dp,
+                model = StockMedia.conversationAvatarModel(conversation.avatar),
+                circle = true,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        AgentAvatarAction(
+            icon = ShiYuIcons.Image,
+            title = "从相册选择",
+            subtitle = "选一张图片作为她在 App 里的头像",
+            onClick = onPickImage,
+        )
+        if (custom) {
+            Spacer(Modifier.height(10.dp))
+            AgentAvatarAction(
+                icon = ShiYuIcons.Refresh,
+                title = "恢复默认头像",
+                subtitle = "回到内置的悦悦形象",
+                onClick = onReset,
+            )
+        }
+        Spacer(Modifier.height(18.dp))
+        SheetCancelButton(onClick = onDismiss, text = "取消")
+    }
+}
+
+@Composable
+private fun AgentAvatarAction(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    val colors = ShiYuTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surface2)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = colors.ink2,
+            modifier = Modifier.width(20.dp).height(20.dp),
+        )
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = colors.ink,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = 19.sp,
+            )
+            Text(
+                text = subtitle,
+                color = colors.ink3,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+            )
+        }
+        Icon(
+            imageVector = ShiYuIcons.Chevron,
+            contentDescription = null,
+            tint = colors.ink3,
+            modifier = Modifier.width(18.dp).height(18.dp),
+        )
     }
 }
 

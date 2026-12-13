@@ -109,6 +109,41 @@ class VisionSettings:
 
 
 @dataclass(frozen=True)
+class AttentionSettings:
+    """注意力层：谁在说话 / 要不要接 / 要不要记住。
+
+    mode:
+        rules   纯规则，不调 LLM
+        hybrid  规则实时决策 + LLM 异步语义标注（默认）
+        llm     灰区同步等 LLM（慢 1~2s，仅用于对比实验）
+    """
+
+    enabled: bool
+    mode: str
+    vocatives: tuple[str, ...]
+    echo_window_secs: float
+    echo_similarity: float
+    echo_min_chars: int
+    noise_floor_db: float
+    media_min_secs: float
+    media_min_chars: int
+    ambient_ttl_secs: float
+    ambient_notable_window_secs: float
+    backchannel_enabled: bool
+    recall_enabled: bool
+    llm_enabled: bool
+    llm_base_url: str
+    llm_model: str
+    llm_api_key_env: str
+    llm_api_key_file: str
+    llm_claude_settings_path: str
+    llm_timeout_ms: int
+    llm_sync_timeout_ms: int
+    llm_max_tokens: int
+    llm_reasoning_effort: str
+
+
+@dataclass(frozen=True)
 class Settings:
     agent_name: str
     livekit_url: str
@@ -123,6 +158,7 @@ class Settings:
     bargein: BargeInSettings
     video: VideoSettings
     vision: VisionSettings
+    attention: AttentionSettings
     raw: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -146,11 +182,17 @@ def load_settings() -> Settings:
     bargein = _section(raw, "bargein")
     video = _section(raw, "video")
     vision = _section(raw, "vision")
+    attention = _section(raw, "attention")
+    attention_llm = _section(attention, "llm")
     bn_agent = vision.get("bn_agent") if isinstance(vision.get("bn_agent"), dict) else {}
 
     keywords = vision.get("auto_look_keywords")
     if not isinstance(keywords, list):
         keywords = []
+
+    vocatives = attention.get("vocatives")
+    if not isinstance(vocatives, list) or not vocatives:
+        vocatives = ["悦悦", "月月", "月悦", "悦月", "小悦"]
 
     return Settings(
         agent_name=_env("AGENT_NAME", str(raw.get("agent_name") or "yueyue")),
@@ -202,6 +244,47 @@ def load_settings() -> Settings:
                 bn_agent.get("api_key_file") or "E:/BN_agent/.secrets/api_key.txt"
             ),
             bn_agent_tool_name=str(bn_agent.get("tool_name") or "image_understand"),
+        ),
+        attention=AttentionSettings(
+            enabled=_env_bool("ATTENTION_ENABLED", bool(attention.get("enabled", True))),
+            mode=_env("ATTENTION_MODE", str(attention.get("mode") or "hybrid")).strip().lower(),
+            vocatives=tuple(str(v) for v in vocatives),
+            echo_window_secs=float(attention.get("echo_window_secs", 6.0)),
+            echo_similarity=float(attention.get("echo_similarity", 0.72)),
+            echo_min_chars=int(attention.get("echo_min_chars", 4)),
+            noise_floor_db=float(attention.get("noise_floor_db", -46.0)),
+            media_min_secs=float(attention.get("media_min_secs", 7.0)),
+            media_min_chars=int(attention.get("media_min_chars", 20)),
+            ambient_ttl_secs=float(attention.get("ambient_ttl_secs", 300.0)),
+            ambient_notable_window_secs=float(attention.get("ambient_notable_window_secs", 150.0)),
+            backchannel_enabled=_env_bool(
+                "ATTENTION_BACKCHANNEL", bool(attention.get("backchannel_enabled", True))
+            ),
+            recall_enabled=_env_bool("ATTENTION_RECALL", bool(attention.get("recall_enabled", True))),
+            llm_enabled=_env_bool(
+                "ATTENTION_LLM", bool(attention_llm.get("enabled", True))
+            ),
+            llm_base_url=_env(
+                "ATTENTION_LLM_BASE_URL",
+                str(attention_llm.get("base_url") or "http://127.0.0.1:3425/v1"),
+            ).rstrip("/"),
+            # 判断层用哪个模型：走用户自己的 magpie 网关，实测 deepseek-flash 是唯一
+            # 能在 max_tokens=2 + reasoning_effort=none 下稳定输出字母的（p50 1.6s）。
+            llm_model=_env(
+                "ATTENTION_LLM_MODEL",
+                str(attention_llm.get("model") or "deepseek/deepseek-flash"),
+            ),
+            llm_api_key_env=str(attention_llm.get("api_key_env") or "ANTHROPIC_AUTH_TOKEN"),
+            llm_api_key_file=_env(
+                "ATTENTION_LLM_API_KEY_FILE", str(attention_llm.get("api_key_file") or "")
+            ),
+            llm_claude_settings_path=str(
+                attention_llm.get("claude_settings_path") or "~/.claude/settings.json"
+            ),
+            llm_timeout_ms=int(attention_llm.get("timeout_ms", 8000)),
+            llm_sync_timeout_ms=int(attention_llm.get("sync_timeout_ms", 2500)),
+            llm_max_tokens=int(attention_llm.get("max_tokens", 4)),
+            llm_reasoning_effort=str(attention_llm.get("reasoning_effort") or "none"),
         ),
         raw=raw,
     )

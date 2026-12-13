@@ -289,9 +289,43 @@ impl ToolResult {
 }
 
 /// Trait implemented by every tool.
+/// 工具执行上下文：显式随调用传进去，不依赖 thread-local。
+///
+/// 插件是以 `cdylib` 单独加载的，`plugin-interface` 在宿主和每个插件里各有一份
+/// 静态副本 —— 宿主 thread-local 里绑的 peer，插件那份是看不见的（同一进程、
+/// 不同模块实例）。所以「谁在问」必须走参数，跨 DLL 边界才靠得住。
+#[derive(Clone, Debug, Default)]
+pub struct ToolContext {
+    /// 当前对话的 peer；空表示未知。
+    pub peer_id: String,
+}
+
+impl ToolContext {
+    pub fn new(peer_id: impl Into<String>) -> Self {
+        Self {
+            peer_id: peer_id.into(),
+        }
+    }
+
+    pub fn peer(&self) -> Option<&str> {
+        let p = self.peer_id.trim();
+        if p.is_empty() {
+            None
+        } else {
+            Some(p)
+        }
+    }
+}
+
 pub trait ToolExecutor: Send + Sync {
     fn def(&self) -> &ToolDef;
     fn execute(&self, args: &serde_json::Value) -> ToolResult;
+
+    /// 带上下文的执行入口。默认实现忽略上下文，直接走 `execute`，
+    /// 老插件不需要改动；需要知道「谁在问」的插件（记忆检索）覆盖它。
+    fn execute_with_ctx(&self, args: &serde_json::Value, _ctx: &ToolContext) -> ToolResult {
+        self.execute(args)
+    }
 }
 
 /// Thread-safe registry of tools.
@@ -332,6 +366,41 @@ impl ToolRegistry {
     }
     pub fn is_empty(&self) -> bool {
         self.executors.is_empty()
+    }
+}
+
+// ── Tool call context ────────────────────────────────────────────────────────
+
+/// 工具执行期的对话上下文。
+///
+/// `ToolExecutor::execute(args)` 只拿得到参数，但很多工具需要知道「谁在问」——
+/// 例如记忆检索必须限定在当前 peer 内，否则访客能翻主人的记忆。
+/// 宿主在调用工具前用 [`with_peer`] 绑定 peer，工具内用 [`current_peer`] 读取；
+/// 走 `spawn_blocking` 也无所谓，因为绑定发生在执行闭包内部。
+pub mod tool_context {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CURRENT_PEER: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// 在工具执行期间绑定当前对话的 peer（空串视为未知）。
+    pub fn with_peer<R>(peer: &str, f: impl FnOnce() -> R) -> R {
+        let previous = CURRENT_PEER.with(|cell| {
+            cell.replace(if peer.trim().is_empty() {
+                None
+            } else {
+                Some(peer.trim().to_string())
+            })
+        });
+        let result = f();
+        CURRENT_PEER.with(|cell| *cell.borrow_mut() = previous);
+        result
+    }
+
+    /// 当前工具执行所属的 peer；未绑定时为 `None`。
+    pub fn current_peer() -> Option<String> {
+        CURRENT_PEER.with(|cell| cell.borrow().clone())
     }
 }
 
@@ -398,12 +467,67 @@ pub struct FetchChatHistory {
     pub peer_id: Option<String>,
 }
 
+/// 追加一条「带图」的聊天记录（图片单独一列，不进 message_json）。
+///
+/// 图片只写文件名，读的时候再拼成 `/api/chat/image/<name>`：
+/// 客户端重进会话会用服务端历史回填，没有这条记录的话图片气泡会退化成
+/// 一句「（对方给你发来一张图片）」，或者干脆整条消失。
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct AppendChatImage {
+    pub role: String,
+    pub content: String,
+    pub peer_id: Option<String>,
+    /// 服务端图片缓存里的文件名（不含路径）。
+    pub image: String,
+}
+
 /// A single chat history record returned from the database.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatHistoryRecord {
     pub role: String,
     pub content: String,
     pub peer_id: Option<String>,
+    /// 这条记录附带的图片地址（`/api/chat/image/<file>`）。
+    ///
+    /// 聊天里发过的图不能只活在客户端内存里：手机重进会话时会用服务端历史整体
+    /// 覆盖本地消息，没有这个字段的话图片气泡会退化成一句「（对方给你发来一张图片）」。
+    /// 老记录 / 纯文字消息为 None，序列化时省略，不影响既有调用方。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    /// 这条记录附带的文件下载地址（`/api/chat/file/<file>`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_url: Option<String>,
+    /// 原始文件名（气泡上显示）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    /// 文件字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<i64>,
+    /// MIME 类型（打开文件时决定用哪个系统应用）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_mime: Option<String>,
+}
+
+/// 追加一条「带文件」的聊天记录。
+///
+/// 文件本体落在服务端 `data/chat_files/`，库里只存文件名与元信息，
+/// 读的时候拼成 `/api/chat/file/<stored>`：手机重进会话时才能还原成文件气泡，
+/// 而不是一句「用户发了个文件」。
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct AppendChatFile {
+    pub role: String,
+    pub content: String,
+    pub peer_id: Option<String>,
+    /// 原始文件名（显示用）。
+    pub file_name: String,
+    pub file_size: i64,
+    pub file_mime: String,
+    /// 服务端缓存目录里的文件名（不含路径）。
+    pub stored: String,
+    /// 是否对手机端隐藏（默认可见）。
+    pub hidden: bool,
 }
 
 /// Unified chat store message — combines read and write operations
@@ -416,6 +540,11 @@ pub enum ChatStoreMsg {
         role: String,
         content: String,
         peer_id: Option<String>,
+        /// `true` = 只进 LLM 上下文，不在客户端聊天历史里显示（例如通话转写）。
+        ///
+        /// 隐藏行仍会被 `FetchRecent` 取到并喂给模型，但 `/api/chat/history`
+        /// 只返回 `visible = 1` 的行，手机端不会把它当聊天消息渲染。
+        hidden: bool,
     },
     /// Fetch recent N records (oldest-first).
     FetchRecent {
@@ -439,6 +568,10 @@ pub struct ChatRequest {
     /// Peer identity, format: "{source}:{platform_unique_id}".
     pub peer_id: String,
     pub tools: Vec<serde_json::Value>,
+    /// OpenAI-compatible `tool_choice`. `None` = "auto" when tools exist.
+    /// Some Android intents (看照片 / 换装 / 改图) must actually run a tool,
+    /// so the host pins the required function instead of relying on the model.
+    pub tool_choice: Option<serde_json::Value>,
     pub skip_store: bool,
     /// Plugin passive contexts (snapshots) injected into messages.
     pub contexts: Vec<String>,
@@ -697,6 +830,17 @@ pub trait Plugin: Send {
         self.snapshot()
     }
 
+    /// Query-aware peer snapshot — used for retrieval-style memory plugins.
+    ///
+    /// `query` is the user's current message (possibly truncated), so a plugin
+    /// can recall only what is relevant instead of dumping everything.
+    /// Default implementation ignores the query and falls back to
+    /// [`Plugin::snapshot_for_peer`], so existing plugins need no change.
+    fn snapshot_for_query(&self, peer_id: &str, query: &str) -> Option<String> {
+        let _ = query;
+        self.snapshot_for_peer(peer_id)
+    }
+
     /// Return an HTTP API handler, if this plugin exposes endpoints.
     fn api_handler(&self) -> Option<&dyn PluginApi> {
         None
@@ -767,6 +911,15 @@ pub struct RefreshSnapshots;
 #[rtype(result = "()")]
 pub struct RefreshSnapshotsForPeer {
     pub peer_id: String,
+}
+
+/// Refresh peer-scoped snapshots **with the current user query**, enabling
+/// retrieval-based plugins (e.g. memory-sea) to recall relevant history only.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct RefreshSnapshotsForQuery {
+    pub peer_id: String,
+    pub query: String,
 }
 
 /// Proxy an HTTP request to a plugin's API handler.

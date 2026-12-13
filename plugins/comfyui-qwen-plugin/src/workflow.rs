@@ -24,6 +24,8 @@ pub const MIN_DIMENSION: u32 = 64;
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_OUTPUT_PIXELS: u64 = 2048 * 2048;
 pub const DIMENSION_ALIGN: u64 = 32;
+/// 参考图编码长边上限（越大越能看清五官，显存也越吃）。
+pub const REFERENCE_RESOLUTION_MAX: i64 = 1024;
 
 pub const QWEN_ENCODE_CLASS: &str = "TextEncodeQwenImage21";
 pub const QWEN_REQUIRED_BINDINGS: &[&str] =
@@ -331,6 +333,23 @@ impl WorkflowTemplate {
             self.set(&mut workflow, "height", json!(h))?;
             (Some(w), Some(h), false)
         };
+
+        // 参考图长边按 1024 封顶：768 时定妆图里的脸只剩几十像素，
+        // 模型根本认不出长相（实测出图跟她完全不像）；1024 保细节，
+        // 又不跟着竖屏画布无限放大，显存还能稳住。
+        if let (Some(w), Some(h)) = (width, height) {
+            let mut target = i64::from(w.max(h)).clamp(64, REFERENCE_RESOLUTION_MAX);
+            // 8GB 显存下两张整图参考会把 Qwen3VL 视觉编码器压出
+            // `hostbuf_file_reader_read failed`（Windows 1450）甚至整进程崩溃；
+            // 多参考图时降到源 API 的 768，单参考图保留 1024 保住脸。
+            if total_images > 1 {
+                target = target.min(768);
+            }
+            let inputs = node_inputs_mut(&mut workflow, &encode_node)?;
+            if inputs.get("resolution").map(Value::is_number).unwrap_or(false) {
+                inputs.insert("resolution".to_string(), json!(target));
+            }
+        }
 
         if let Some(steps) = req.steps {
             if self.has_binding("steps") {
@@ -724,6 +743,28 @@ mod tests {
         let built = template().build_qwen_workflow(&req).unwrap();
         assert_eq!(built.workflow["5"]["inputs"]["prompt"], "一只蓝色陶瓷小鸟");
         assert_eq!(built.workflow["5"]["inputs"]["negative_prompt"], "blurry");
+    }
+
+    #[test]
+    fn multi_reference_generation_lowers_encoder_resolution() {
+        let one = QwenBuildRequest {
+            width: Some(768),
+            height: Some(1024),
+            ..build(&["a.png"])
+        };
+        let built = template().build_qwen_workflow(&one).unwrap();
+        assert_eq!(built.workflow["5"]["inputs"]["resolution"], 1024);
+
+        let two = QwenBuildRequest {
+            width: Some(768),
+            height: Some(1024),
+            ..build(&["a.png", "b.png"])
+        };
+        let built = template().build_qwen_workflow(&two).unwrap();
+        assert_eq!(
+            built.workflow["5"]["inputs"]["resolution"], 768,
+            "多参考图降到 768，避免 8GB 显存下视觉编码器崩溃"
+        );
     }
 
     #[test]

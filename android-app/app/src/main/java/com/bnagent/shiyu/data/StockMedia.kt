@@ -66,12 +66,15 @@ object StockMedia {
      * 头像模型：内置资源名走 drawable；相册选的「自定义头像」是 `file:///...` 路径，交给 Coil 加载。
      * 文件已被删掉时回退 [AVATAR_ME]。
      */
-    fun avatarModel(asset: String): Any? =
+    fun avatarModel(asset: String, fallback: String = AVATAR_ME): Any? =
         if (asset.startsWith("file://")) {
             java.io.File(android.net.Uri.parse(asset).path.orEmpty())
                 .takeIf { it.isFile }
-                ?: R.drawable.avatar_me
+                ?: drawableFor(fallback)
         } else {
-            drawableFor(asset)
+            drawableFor(asset) ?: drawableFor(fallback)
         }
+
+    /** 会话头像：自定义文件读取失败时回退到 Agent 定妆头像，而不是我自己的头像。 */
+    fun conversationAvatarModel(asset: String): Any? = avatarModel(asset, fallback = AGENT_YUEYUE)
 }

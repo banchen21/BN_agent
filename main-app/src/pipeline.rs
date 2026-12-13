@@ -15,9 +15,11 @@
 use actix::prelude::*;
 use parking_lot::Mutex;
 use plugin_interface::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::chat_store::{AppendJsonMessage, ChatStoreActor};
+use crate::llm_actor::is_safety_refusal;
 use crate::metrics_actor::{MetricsActor, RecordError, RecordLlmLatency, RecordToolCall};
 use crate::plugin_manager::PluginManager;
 use crate::rate_limit_actor::{CheckRateLimit, RateLimitActor};
@@ -25,6 +27,128 @@ use crate::retry_actor::{RetryActor, RetryChatRequest};
 use crate::token_usage_actor::{CheckTokenBudget, RecordTokenUsage, TokenUsageActor};
 
 const NO_PROACTIVE_MARKER: &str = "[NO_PROACTIVE]";
+
+/// 主动开口时允许模型调用的工具。
+///
+/// 以前主动回合是 `allow_tools=false`，模型只能发文字，所以看起来「太死」。
+/// 这里只放开「表达自己」相关的：现画照片、从相册挑旧照、发语音；
+/// 设备控制、文件、命令这类有副作用的工具一律不开放，避免半夜自己乱动手机。
+const PROACTIVE_TOOLS: &[&str] = &[
+    "comfyui_generate_image",
+    "album_browse",
+    "album_view",
+    "album_save",
+    "send_photo",
+    "send_generated",
+    "send_voice",
+];
+
+/// 一轮生成最终有没有形成可投递的回复；主动插件用它决定是否提交额度/退避。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessOutcome {
+    Sent,
+    Skipped,
+    Failed,
+}
+
+impl ProcessOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// 同一 peer 连续开自检的上限。模型可以「重画 → image.gen.complete → 自检 → 再重画」
+/// 无限循环，每一轮都真跑一次 GPU。连续第 4 次完成时不再开自检，直接收尾。
+const MAX_CONSECUTIVE_IMAGE_REVIEWS: u32 = 3;
+
+/// 截断检索查询：只取用户这句话的前若干字符，避免把整段粘贴内容当查询。
+/// 按 char 边界切分，保证中文不被截断成半个字符。
+fn truncate_query(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars.min(text.len()));
+    for (i, ch) in text.chars().enumerate() {
+        if i >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 记一次「生图完成」，返回该 peer 连续第几次。收到该 peer 的 user.message 时清零。
+fn bump_image_review_streak(streak: &mut HashMap<String, u32>, peer_id: &str) -> u32 {
+    let count = streak.entry(peer_id.to_string()).or_insert(0);
+    *count += 1;
+    *count
+}
+
+/// `chat.activity` 里「用户这一侧」的 peer。
+///
+/// Android / HTTP 的 `/api/chat` 用户回合不经过 `HandleUserMessage`，只能在心跳上判断：
+/// `role=user` 才算用户开口，用来清零连续生图自检计数。空 peer 视为未知，返回 None。
+fn chat_activity_user_peer(data: &serde_json::Value) -> Option<&str> {
+    if data.get("role").and_then(|v| v.as_str()) != Some("user") {
+        return None;
+    }
+    // 原样返回（不做 trim），必须和 image.gen.complete 里的 peer_id 完全一致才能命中。
+    data.get("peer_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// 生图完成后的自检提示。
+///
+/// 手机端有 `assistant.image` 下行通道，所以走相册流程（album_save / send_generated）；
+/// TG / 微信 / web 没有这条通道，必须把本地文件路径交给模型，让它调用当前平台的发送图片工具。
+fn build_image_review_prompt(
+    peer_id: &str,
+    job_id: &str,
+    prompt_hint: &str,
+    staged_path: &str,
+) -> String {
+    if peer_id.starts_with("android:") {
+        return format!(
+            "（内部自检，不是对方说的话）你刚画的那张图（任务 {job_id}）好了，就附在这条消息里；\
+             只有你自己看得到，对方还没收到，发不发由你决定。\n\
+             先亲眼检查脸、手、身体比例、衣服、背景有没有崩坏、糊、多手多脚、奇怪文字，\
+             以及跟你原本想画的（{prompt_hint}）差得远不远；不要凭提示词编造没看到的细节。\n\
+             然后自己决定：\n\
+             · 满意、要发给他 → 立刻 send_generated(job_id=\"{job_id}\")。\
+               只说话不调它，对方什么也收不到。\n\
+             · 想长期留下 → album_save(job_id=\"{job_id}\", caption=你看过之后写的一句描述)。\
+               要发给对方再补 send_generated，不要用 send_photo：相册序号按文件名排，容易发成旧图。\n\
+             · 有问题或不合适 → 什么都别发也别存，最多再 comfyui_generate_image 重画一次；\
+               还不行就直接跟对方说这次没画好。\n\
+             这张是你自己刚画的，不是对方发来的照片；不要说「图片已生成」这种系统口吻，\
+             用一两句话自然地回。"
+        );
+    }
+
+    let path_hint = if staged_path.trim().is_empty() {
+        "（事件里没带本地路径，先去暂存区确认文件）".to_string()
+    } else {
+        staged_path.trim().to_string()
+    };
+    format!(
+        "（内部自检，不是对方说的话）你刚画的那张图（任务 {job_id}）好了，就附在这条消息里。\n\
+         先亲眼检查脸、手、身体比例、衣服、背景有没有崩坏、糊、多手多脚、奇怪文字，\
+         以及跟你原本想画的（{prompt_hint}）差得远不远。\n\
+         当前对话不在手机端，图不会自己送到对方，所以看完之后：\n\
+         · 画面正常 → 调用当前平台的发送图片工具，把本地文件发出去（file_path=\"{path_hint}\"）：\
+           当前是 Telegram 就用 tg_send_photo，微信就用 wechat_send_image，其它平台用该平台对应的发图工具；\
+           要跟着图说的那一两句必须放进工具的 caption（tg_send_photo）或 text（wechat_send_image）参数里。\
+           不要用 album_save / send_generated 代替发图，它们不会把图送到对方。\n\
+         · 画面正常、也想长期留档 → 先 album_save(job_id=\"{job_id}\", caption=你看过之后写的一句描述) 收进相册，\
+           之后用 send_photo(index=保存后告诉你的序号) 拿到本地 file_path，再用上面的平台工具发出去。\n\
+         · 有问题或不合适 → 什么都别发也别存，最多再重新生成一次；\
+           还不行就直接跟对方说今天画不出来。\n\
+         发图本身算「直接发送」，之后单独写的正文可能不会下发，所以想说的话一定要随图放进 caption/text。\
+         不要编造没看到的细节，不要说「图片已生成」这种系统口吻。"
+    )
+}
 
 // ── Messages ─────────────────────────────────────────────────────────────────
 
@@ -42,7 +166,7 @@ pub struct HandleUserMessage {
 
 pub struct PipelineActor {
     retry_addr: Recipient<RetryChatRequest>,
-    snapshot_refresher: Recipient<RefreshSnapshotsForPeer>,
+    snapshot_refresher: Recipient<RefreshSnapshotsForQuery>,
     tool_registry: Arc<Mutex<ToolRegistry>>,
     snapshots: Arc<Mutex<Vec<String>>>,
     event_bus: Recipient<Event>,
@@ -53,6 +177,10 @@ pub struct PipelineActor {
     tool_call_addr: Recipient<RecordToolCall>,
     error_addr: Recipient<RecordError>,
     store_addr: Recipient<AppendJsonMessage>,
+    /// 图片下行时同步写一条「带图」的历史记录，手机端缓存丢了也能重进会话找回。
+    chat_image_addr: Recipient<AppendChatImage>,
+    /// 每个 peer 连续「生图完成 → 自检」的次数；收到该 peer 的 user.message 时清零。
+    image_review_streak: HashMap<String, u32>,
 }
 
 impl PipelineActor {
@@ -80,6 +208,7 @@ impl PipelineActor {
             metrics_addr.clone().recipient(),
             metrics_addr.clone().recipient(),
             metrics_addr.recipient(),
+            store_addr.clone().recipient(),
             store_addr.recipient(),
         )
     }
@@ -87,7 +216,7 @@ impl PipelineActor {
     #[allow(clippy::too_many_arguments)]
     fn from_parts(
         retry_addr: Recipient<RetryChatRequest>,
-        snapshot_refresher: Recipient<RefreshSnapshotsForPeer>,
+        snapshot_refresher: Recipient<RefreshSnapshotsForQuery>,
         tool_registry: Arc<Mutex<ToolRegistry>>,
         snapshots: Arc<Mutex<Vec<String>>>,
         event_bus: Recipient<Event>,
@@ -98,6 +227,7 @@ impl PipelineActor {
         tool_call_addr: Recipient<RecordToolCall>,
         error_addr: Recipient<RecordError>,
         store_addr: Recipient<AppendJsonMessage>,
+        chat_image_addr: Recipient<AppendChatImage>,
     ) -> Self {
         Self {
             retry_addr,
@@ -112,6 +242,8 @@ impl PipelineActor {
             tool_call_addr,
             error_addr,
             store_addr,
+            chat_image_addr,
+            image_review_streak: HashMap::new(),
         }
     }
 }
@@ -138,7 +270,7 @@ async fn process_message(
     file_base64: Option<String>,
     file_name: Option<String>,
     retry_addr: Recipient<RetryChatRequest>,
-    snapshot_refresher: Recipient<RefreshSnapshotsForPeer>,
+    snapshot_refresher: Recipient<RefreshSnapshotsForQuery>,
     tool_registry: Arc<Mutex<ToolRegistry>>,
     snapshots: Arc<Mutex<Vec<String>>>,
     event_bus: Recipient<Event>,
@@ -149,25 +281,35 @@ async fn process_message(
     tool_call_addr: Recipient<RecordToolCall>,
     error_addr: Recipient<RecordError>,
     store_addr: Recipient<AppendJsonMessage>,
+    // 图片下行时补一条带图的历史记录（手机端本地缓存丢了也能找回）。
+    chat_image_addr: Recipient<AppendChatImage>,
     // 存库时用的真实 user 文本：传 Some(String::new()) 可让本次 user 消息不入库（主动触发用）
     original_user_msg: Option<String>,
     allow_tools: bool,
     defer_store: bool,
     drop_reply_marker: Option<String>,
-) {
+    // 主动消息专用：要求 MessageRouter 精确投递，禁止 source 未知时广播兜底。
+    strict_target: bool,
+    // 本轮允许调用的工具白名单；None = 不额外限制（仍受 allow_tools 控制）。
+    tool_allowlist: Option<&'static [&'static str]>,
+) -> ProcessOutcome {
     // 1. Rate limit check.
     let allowed = rate_limit_addr.send(CheckRateLimit).await.unwrap_or(true);
     if !allowed {
         log::warn!("[Pipeline] rate limited");
-        emit_reply(
+        if strict_target {
+            return ProcessOutcome::Failed;
+        }
+        emit_reply_ex(
             "⏳ 请求过于频繁，请稍后再试。",
             &source,
             &peer_id,
             None,
             &event_bus,
+            strict_target,
         )
         .await;
-        return;
+        return ProcessOutcome::Failed;
     }
 
     // 1b. Token budget check.
@@ -180,7 +322,10 @@ async fn process_message(
                 check.used,
                 check.limit
             );
-            emit_reply(
+            if strict_target {
+                return ProcessOutcome::Failed;
+            }
+            emit_reply_ex(
                 &format!(
                     "🪙 Token 额度（{}）已用尽（{}/{}），请稍后再试。",
                     period, check.used, check.limit
@@ -189,19 +334,22 @@ async fn process_message(
                 &peer_id,
                 None,
                 &event_bus,
+                strict_target,
             )
             .await;
-            return;
+            return ProcessOutcome::Failed;
         }
     }
 
     // 2. Generate request_id and register with cancellation.
     let request_id = uuid::Uuid::new_v4().to_string();
 
-    // 3. Refresh peer-scoped snapshots.
+    // 3. Refresh peer-scoped snapshots — 带上用户原话，供记忆类插件按 query 检索。
+    let retrieve_query = truncate_query(&text, 400);
     let _ = snapshot_refresher
-        .send(RefreshSnapshotsForPeer {
+        .send(RefreshSnapshotsForQuery {
             peer_id: peer_id.clone(),
+            query: retrieve_query,
         })
         .await;
     let contexts: Vec<String> = snapshots.lock().clone();
@@ -212,6 +360,11 @@ async fn process_message(
         reg.all_defs()
             .iter()
             .filter(|d| !d.internal)
+            .filter(|d| {
+                tool_allowlist
+                    .map(|list| list.contains(&d.name.as_str()))
+                    .unwrap_or(true)
+            })
             .map(|d| {
                 serde_json::json!({
                     "type": "function",
@@ -234,6 +387,7 @@ async fn process_message(
             message: text.clone(),
             peer_id: peer_id.clone(),
             tools: tools.clone(),
+            tool_choice: None,
             skip_store: defer_store,
             contexts: contexts.clone(),
             jailbreak_index: None,
@@ -266,19 +420,23 @@ async fn process_message(
             error_addr.do_send(RecordError {
                 category: "llm_api".into(),
             });
-            emit_reply(
+            if strict_target {
+                return ProcessOutcome::Failed;
+            }
+            emit_reply_ex(
                 &format!("抱歉，出错了：{}", e),
                 &source,
                 &peer_id,
                 Some(&request_id),
                 &event_bus,
+                strict_target,
             )
             .await;
-            return;
+            return ProcessOutcome::Failed;
         }
         Err(e) => {
             log::error!("[Pipeline] LLM mailbox error: {}", e);
-            return;
+            return ProcessOutcome::Failed;
         }
     };
 
@@ -311,17 +469,26 @@ async fn process_message(
     // 累积全部轮次的 tool_calls 和 tool_results，每轮一起传给 LLM。
     let mut all_tool_calls: Vec<ToolCall> = Vec::new();
     let mut all_tool_results: Vec<String> = Vec::new();
+    // `album_view` 的图只回灌给模型自己看，不作为下行消息发给用户。
+    let mut self_view_next: Option<String> = None;
     // 是否已通过 IM 插件工具直接发送了消息（避免 emit_reply 重复发送）
     let mut already_sent_via_im = false;
+    // 本轮是否真的产出了可投递的媒体（图片/语音/已启动的生图任务）。
+    // 主动开口时模型可能「只发图不说话」，这种也算已送达。
+    let mut tool_delivered = false;
     let mut current_request_id = request_id.clone();
 
-    loop {
+    let outcome = loop {
         if current_resp.tool_calls.is_empty() || tool_round >= max_tool_rounds {
             let final_text = current_resp.content.trim();
-            let drop_final_reply = drop_reply_marker
-                .as_deref()
-                .map(|marker| final_text == marker)
-                .unwrap_or(false);
+            // 上游连续拒答（自动重生成之后仍是审核文案）不能投递到 IM，
+            // 也不能写进历史：它既不是角色台词，还会在下一轮被当成她自己说过的话回放。
+            let final_is_refusal = is_safety_refusal(final_text);
+            let drop_final_reply = final_is_refusal
+                || drop_reply_marker
+                    .as_deref()
+                    .map(|marker| is_drop_reply(final_text, marker))
+                    .unwrap_or(false);
 
             // 持久化：工具调用链（不论最终有无文本回复，都要保存）
             if tool_round > 0 {
@@ -363,7 +530,7 @@ async fn process_message(
                     peer_id: peer_id.clone(),
                     message_json: serde_json::json!({
                         "role": "assistant",
-                        "content": if current_resp.content.is_empty() {
+                        "content": if current_resp.content.is_empty() || final_is_refusal {
                             serde_json::Value::Null
                         } else {
                             serde_json::Value::String(current_resp.content.clone())
@@ -389,12 +556,13 @@ async fn process_message(
             // 广播最终回复（仅当有文本且未通过 IM 工具直接发送时）
             if !current_resp.content.trim().is_empty() && !already_sent_via_im && !drop_final_reply
             {
-                emit_reply(
+                emit_reply_ex(
                     &current_resp.content,
                     &source,
                     &peer_id,
                     Some(&current_request_id),
                     &event_bus,
+                    strict_target,
                 )
                 .await;
             }
@@ -413,7 +581,17 @@ async fn process_message(
                     "pipeline",
                 ));
             }
-            break;
+            let sent = already_sent_via_im
+                || tool_delivered
+                || (!current_resp.content.trim().is_empty() && !drop_final_reply);
+            let outcome = if sent {
+                ProcessOutcome::Sent
+            } else if drop_final_reply || current_resp.content.trim().is_empty() {
+                ProcessOutcome::Skipped
+            } else {
+                ProcessOutcome::Failed
+            };
+            break outcome;
         }
 
         log::info!(
@@ -428,7 +606,7 @@ async fn process_message(
                 .collect::<Vec<_>>()
         );
 
-        // 执行本轮工具调用。
+        // 执行本轮工具调用（上轮末尾已 take() 走，self_view_next 此刻为 None）。
         let mut round_results: Vec<String> = Vec::new();
         for tc in &current_resp.tool_calls {
             let executor = {
@@ -446,6 +624,7 @@ async fn process_message(
                         args,
                         &tc.name,
                         crate::tool_exec::tool_timeout_secs(),
+                        &peer_id,
                     )
                     .await
                 }
@@ -467,6 +646,15 @@ async fn process_message(
                     result.content
                 );
                 round_results.push(format!("【{}】\n{}", tc.name, result.content));
+                if let Some(b64) = result
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("self_view_base64"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    self_view_next = Some(b64.to_string());
+                }
 
                 // 标记：IM 插件工具已直接发送消息到用户，避免 emit_reply 重复
                 if tc.name.starts_with("tg_send_")
@@ -474,6 +662,122 @@ async fn process_message(
                     || tc.name == "wechat_send_message"
                 {
                     already_sent_via_im = true;
+                }
+
+                // 图片下行（问题五）：手机没有自己的图片通道（原来只有 tg_send_photo /
+                // wechat_send_image 这类 IM 插件能把图发出去）。任何工具只要在 metadata 里
+                // 带回 image_base64，就在这里发一条 `assistant.image` 事件，
+                // 由 ChatOutbox 按 peer 收进队列，手机轮询 /api/chat/pending 时取走。
+                if peer_id.starts_with("android:") {
+                    if let Some(b64) = result
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("image_base64"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let mime = result
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("mime_type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("image/png")
+                            .to_string();
+                        let caption = result
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("caption"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        log::info!(
+                            "[Pipeline] tool '{}' 产出图片（{} KB），投递给手机 peer {}",
+                            tc.name,
+                            b64.len() / 1024,
+                            peer_id
+                        );
+                        tool_delivered = true;
+                        // 先落一份服务端缓存并写历史，再发事件（b64 随后被 move 走）。
+                        if let Some(name) = crate::save_chat_image(b64, &mime) {
+                            chat_image_addr.do_send(AppendChatImage {
+                                role: "assistant".to_string(),
+                                content: caption.clone(),
+                                peer_id: Some(peer_id.clone()),
+                                image: name,
+                            });
+                        }
+                        event_bus.do_send(Event {
+                            topic: "assistant.image".into(),
+                            data: serde_json::json!({
+                                "peer_id": peer_id.clone(),
+                                "image_base64": b64,
+                                "mime_type": mime,
+                                "text": caption,
+                                "tool": tc.name.clone(),
+                            }),
+                            source: "pipeline".into(),
+                            timestamp: 0,
+                        });
+                    }
+
+                    // 语音下行：send_voice 在 metadata 里带回 WAV base64，
+                    // 和图片一样由 ChatOutbox 收进队列，手机轮询 /api/chat/pending 取走。
+                    if let Some(b64) = result
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("audio_base64"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let mime = result
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("mime_type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("audio/wav")
+                            .to_string();
+                        let transcript = result
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("transcript"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let duration = result
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("duration_secs"))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1)
+                            .max(1);
+                        log::info!(
+                            "[Pipeline] tool '{}' 产出语音（{} KB，{}s），投递给手机 peer {}",
+                            tc.name,
+                            b64.len() / 1024,
+                            duration,
+                            peer_id
+                        );
+                        tool_delivered = true;
+                        event_bus.do_send(Event {
+                            topic: "assistant.voice".into(),
+                            data: serde_json::json!({
+                                "peer_id": peer_id.clone(),
+                                "audio_base64": b64,
+                                "mime_type": mime,
+                                "duration_secs": duration,
+                                "text": transcript,
+                                "tool": tc.name.clone(),
+                            }),
+                            source: "pipeline".into(),
+                            timestamp: 0,
+                        });
+                    }
+                }
+
+                // 异步生图只是启动了任务，图稍后经自检回合投递；
+                // 这里也记「已行动」，避免模型只调工具不说话时被当成没开口。
+                if tc.name == "comfyui_generate_image" {
+                    tool_delivered = true;
                 }
 
                 if tc.name == "generate_image" {
@@ -530,14 +834,20 @@ async fn process_message(
         let next = retry_addr
             .send(RetryChatRequest {
                 request: ChatRequest {
-                    message: String::new(),
+                    message: if self_view_next.is_some() {
+                        "（这是你刚才打开的那张相册原图，只有你自己看得到，没有发给对方。请按亲眼看到的判断。）"
+                            .to_string()
+                    } else {
+                        String::new()
+                    },
                     peer_id: peer_id.clone(),
                     tools: tools.clone(),
+            tool_choice: None,
                     skip_store: true,
                     original_user_msg: None,
                     contexts: contexts.clone(),
                     jailbreak_index: None,
-                    image_base64: None,
+                    image_base64: self_view_next.take(),
                     video_base64: None,
                     video_mime: None,
                     file_base64: None,
@@ -583,7 +893,7 @@ async fn process_message(
                 error_addr.do_send(RecordError {
                     category: "llm_api".into(),
                 });
-                break;
+                break ProcessOutcome::Failed;
             }
             Err(e) => {
                 log::error!(
@@ -591,10 +901,11 @@ async fn process_message(
                     tool_round + 1,
                     e
                 );
-                break;
+                break ProcessOutcome::Failed;
             }
         }
-    }
+    };
+    outcome
 }
 
 // ── Handler: HandleUserMessage ───────────────────────────────────────────────
@@ -603,6 +914,8 @@ impl Handler<HandleUserMessage> for PipelineActor {
     type Result = ResponseActFuture<Self, ()>;
 
     fn handle(&mut self, msg: HandleUserMessage, _ctx: &mut Self::Context) -> Self::Result {
+        // 用户主动说话说明新一轮对话开始，连续自检计数清零。
+        self.image_review_streak.remove(&msg.peer_id);
         let retry_addr = self.retry_addr.clone();
         let snapshot_refresher = self.snapshot_refresher.clone();
         let tool_registry = self.tool_registry.clone();
@@ -615,6 +928,7 @@ impl Handler<HandleUserMessage> for PipelineActor {
         let tool_call_addr = self.tool_call_addr.clone();
         let error_addr = self.error_addr.clone();
         let store_addr = self.store_addr.clone();
+        let chat_image_addr = self.chat_image_addr.clone();
         let text = msg.text;
         let source = msg.source;
         let user_name = msg.user_name;
@@ -644,8 +958,11 @@ impl Handler<HandleUserMessage> for PipelineActor {
                 tool_call_addr,
                 error_addr,
                 store_addr,
+                chat_image_addr,
                 None,
                 true,
+                false,
+                None,
                 false,
                 None,
             )
@@ -664,6 +981,16 @@ impl Handler<Event> for PipelineActor {
     type Result = ();
 
     fn handle(&mut self, event: Event, _ctx: &mut Self::Context) {
+        // ── HTTP / 手机通道的用户回合心跳：清零连续生图自检计数 ──
+        // Android / HTTP 的 /api/chat 不走 HandleUserMessage，这里再兜一次；
+        // 否则同一 Android peer 连画 3 张后，用户新提的第 4 张会被永久跳过自检。
+        if event.topic == "chat.activity" {
+            if let Some(peer_id) = chat_activity_user_peer(&event.data) {
+                self.image_review_streak.remove(peer_id);
+            }
+            return;
+        }
+
         // ── 主动触发：到期后回调 LLM，按当前上下文实时生成主动消息 ──
         if event.topic == "proactive.trigger" {
             let source = event
@@ -698,14 +1025,43 @@ impl Handler<Event> for PipelineActor {
                 .unwrap_or("scheduled")
                 .to_string();
             let idle_secs = event.data.get("idle_secs").and_then(|v| v.as_u64());
+            let recent: Vec<String> = event
+                .data
+                .get("recent")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let now_label = event
+                .data
+                .get("now")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let trigger_id = event
+                .data
+                .get("trigger_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            // 只有手机通道能收图片/语音下行（assistant.image / assistant.voice → ChatOutbox）。
+            let can_media = peer_id.starts_with("android:");
             // 这条提示作为临时 user 消息引导 LLM 主动开口；original_user_msg=Some("") 使其不入库。
-            let text = build_proactive_prompt(&note, &reason, idle_secs);
+            let text =
+                build_proactive_prompt(&note, &reason, idle_secs, &recent, &now_label, can_media);
 
             let retry_addr = self.retry_addr.clone();
             let snapshot_refresher = self.snapshot_refresher.clone();
             let tool_registry = self.tool_registry.clone();
             let snapshots = self.snapshots.clone();
             let event_bus = self.event_bus.clone();
+            let result_bus = event_bus.clone();
             let rate_limit_addr = self.rate_limit_addr.clone();
             let token_budget_addr = self.token_budget_addr.clone();
             let token_usage_addr = self.token_usage_addr.clone();
@@ -713,13 +1069,16 @@ impl Handler<Event> for PipelineActor {
             let tool_call_addr = self.tool_call_addr.clone();
             let error_addr = self.error_addr.clone();
             let store_addr = self.store_addr.clone();
+            let chat_image_addr = self.chat_image_addr.clone();
+            let result_peer = peer_id.clone();
+            let result_reason = reason.clone();
             actix::spawn(async move {
                 log::info!(
                     "[Pipeline] proactive trigger (source={}, peer_id={})",
                     source,
                     peer_id
                 );
-                process_message(
+                let outcome = process_message(
                     text,
                     source,
                     peer_id,
@@ -741,14 +1100,194 @@ impl Handler<Event> for PipelineActor {
                     tool_call_addr,
                     error_addr,
                     store_addr,
+                    chat_image_addr,
                     Some(String::new()),
-                    false,
+                    can_media, // 主动回合只对手机放开「表达自己」的工具
                     true,
                     if reason == "autonomous_idle" {
                         Some(NO_PROACTIVE_MARKER.to_string())
                     } else {
                         None
                     },
+                    true,
+                    Some(PROACTIVE_TOOLS),
+                )
+                .await;
+                result_bus.do_send(Event::new(
+                    "proactive.result",
+                    serde_json::json!({
+                        "trigger_id": trigger_id,
+                        "peer_id": result_peer,
+                        "reason": result_reason,
+                        "status": outcome.as_str(),
+                    }),
+                    "pipeline",
+                ));
+            });
+            return;
+        }
+
+        // ── 异步生图完成：开一轮「带图的自检」，让 Agent 亲眼看过再决定归属 ──
+        // 生成的图常常会有脸崩／多手多脚／诡异构图，所以不自动下发；
+        // 模型在这轮里可以调 album_save / send_generated / 再 generate_image 重画。
+        if event.topic == "image.gen.complete" || event.topic == "image.gen.failed" {
+            let peer_id = event
+                .data
+                .get("peer_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let job_for_log = event
+                .data
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if peer_id.is_empty() {
+                // 没有 peer 就不知道该把自检发给谁；一定要留痕，否则表现就是「画完没下文」。
+                log::warn!(
+                    "[Pipeline] {} 缺少 peer_id，跳过自检（job={job_for_log}）",
+                    event.topic
+                );
+                return;
+            }
+            log::info!(
+                "[Pipeline] 收到 {} peer={} job={}",
+                event.topic,
+                peer_id,
+                job_for_log
+            );
+            let source = peer_id
+                .split_once(':')
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_else(|| "android".to_string());
+            let event_bus = self.event_bus.clone();
+            if event.topic == "image.gen.failed" {
+                let err = event
+                    .data
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("生成失败");
+                log::warn!("[Pipeline] image gen failed for {peer_id}: {err}");
+                actix::spawn(async move {
+                    emit_reply(
+                        "刚想画张图，卡住了，等会儿再试吧。",
+                        &source,
+                        &peer_id,
+                        None,
+                        &event_bus,
+                    )
+                    .await;
+                });
+                return;
+            }
+            // 连续自检上限：同一 peer 第 4 次完成事件不再开自检，免得模型无限「重画→自检」烧 GPU。
+            let streak = bump_image_review_streak(&mut self.image_review_streak, &peer_id);
+            if streak > MAX_CONSECUTIVE_IMAGE_REVIEWS {
+                log::warn!(
+                    "[Pipeline] image self-review limit hit for {peer_id} ({} consecutive completions), skip",
+                    streak
+                );
+                let event_bus = self.event_bus.clone();
+                actix::spawn(async move {
+                    emit_reply(
+                        "这张怎么都画不好，今天先不画了。",
+                        &source,
+                        &peer_id,
+                        None,
+                        &event_bus,
+                    )
+                    .await;
+                });
+                return;
+            }
+            let Some(b64) = event
+                .data
+                .get("base64")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+            else {
+                log::warn!(
+                    "[Pipeline] {} 没有带图片 base64，无法开自检（peer={peer_id} job={job_for_log}）",
+                    event.topic
+                );
+                return;
+            };
+            let job_id = event
+                .data
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let prompt_hint = event
+                .data
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let staged_path = event
+                .data
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let text = {
+                let mut text =
+                    build_image_review_prompt(&peer_id, &job_id, &prompt_hint, &staged_path);
+                // 同一 peer 连续自检：AstrBot 的语义是「不满意最多重试一次」。
+                // 第 2 次还继续重画会无限烧 GPU，明确要求这一轮只能发或如实说不发。
+                if streak >= 2 {
+                    text.push_str(&format!(
+                        "\n（提醒：这已经是第 {streak} 次自检。这一轮不许再重画，\
+                         只能在「发送」和「如实说这次没画好」之间选一个。）"
+                    ));
+                }
+                text
+            };
+
+            let retry_addr = self.retry_addr.clone();
+            let snapshot_refresher = self.snapshot_refresher.clone();
+            let tool_registry = self.tool_registry.clone();
+            let snapshots = self.snapshots.clone();
+            let rate_limit_addr = self.rate_limit_addr.clone();
+            let token_budget_addr = self.token_budget_addr.clone();
+            let token_usage_addr = self.token_usage_addr.clone();
+            let llm_latency_addr = self.llm_latency_addr.clone();
+            let tool_call_addr = self.tool_call_addr.clone();
+            let error_addr = self.error_addr.clone();
+            let store_addr = self.store_addr.clone();
+            let chat_image_addr = self.chat_image_addr.clone();
+            actix::spawn(async move {
+                log::info!("[Pipeline] image self-review for {peer_id}, job={job_id}");
+                process_message(
+                    text,
+                    source,
+                    peer_id,
+                    String::new(),
+                    Some(b64),
+                    None,
+                    None,
+                    None,
+                    None,
+                    retry_addr,
+                    snapshot_refresher,
+                    tool_registry,
+                    snapshots,
+                    event_bus,
+                    rate_limit_addr,
+                    token_budget_addr,
+                    token_usage_addr,
+                    llm_latency_addr,
+                    tool_call_addr,
+                    error_addr,
+                    store_addr,
+                    chat_image_addr,
+                    Some(String::new()), // 这条内部提示不进聊天记录
+                    true,                // 这轮需要工具：存相册 / 发图 / 重画
+                    true,
+                    None,
+                    false,
+                    None,
                 )
                 .await;
             });
@@ -787,6 +1326,8 @@ impl Handler<Event> for PipelineActor {
                     format!("{}:{}", source, "anonymous")
                 }
             });
+        // 用户开口了，说明新的对话轮次开始，连续自检计数清零。
+        self.image_review_streak.remove(&peer_id);
         let user_name = event
             .data
             .get("user_name")
@@ -839,6 +1380,7 @@ impl Handler<Event> for PipelineActor {
         let tool_call_addr = self.tool_call_addr.clone();
         let error_addr = self.error_addr.clone();
         let store_addr = self.store_addr.clone();
+        let chat_image_addr = self.chat_image_addr.clone();
         actix::spawn(async move {
             if !text.is_empty() {
                 log::info!("[Pipeline] @{}: {}", user_name, text);
@@ -869,8 +1411,11 @@ impl Handler<Event> for PipelineActor {
                 tool_call_addr,
                 error_addr,
                 store_addr,
+                chat_image_addr,
                 None,
                 true,
+                false,
+                None,
                 false,
                 None,
             )
@@ -888,12 +1433,31 @@ async fn emit_reply(
     request_id: Option<&str>,
     event_bus: &Recipient<Event>,
 ) {
+    emit_reply_ex(text, source, peer_id, request_id, event_bus, false).await;
+}
+
+async fn emit_reply_ex(
+    text: &str,
+    source: &str,
+    peer_id: &str,
+    request_id: Option<&str>,
+    event_bus: &Recipient<Event>,
+    strict_target: bool,
+) {
     let chat_id = chat_id_from_peer_id(peer_id, source);
+    // 服务端只收拾格式（空行、工具残片），不再替模型切句：模型写多长就发多长，
+    // 分条由它自己换行决定。旧 APK 仍会在客户端按老规则切，但正文和标点不会被
+    // 服务端改写。
+    let text = crate::reply_segments::bubble_text(text);
+    if text.is_empty() {
+        return;
+    }
     let mut payload = serde_json::json!({
         "text": text,
         "source": source,
         "peer_id": peer_id,
         "chat_id": chat_id,
+        "strict_target": strict_target,
     });
     if let Some(request_id) = request_id {
         payload["request_id"] = serde_json::json!(request_id);
@@ -902,32 +1466,160 @@ async fn emit_reply(
     event_bus.do_send(reply);
 }
 
-fn build_proactive_prompt(note: &str, reason: &str, idle_secs: Option<u64>) -> String {
-    let note = note.trim();
+/// 主动开口「怎么说」的共用约束。
+///
+/// 之前三条分支都在跟模型交代差事本身（沉默了几秒、现在由你自主决定、不要提及
+/// 系统提示/插件），模型于是把这件差事写进了台词：点评对方沉默、追问为什么没回、
+/// 解释自己为什么开口、把 [记忆] 资料念出来，语气一下从「她」变成「执行任务的助手」。
+/// 这里改成只给角色内的正向指令：写一句具体的小事，其余一概不写。
+/// 保留 `[系统…]` 前缀是硬约束 —— memory-plugin 的 `is_control_text` 靠它把
+/// 这轮切到 `recent_digest`，否则整段会被当成检索 query 召回一堆字面垃圾。
+const PROACTIVE_STYLE: &str = "只输出要发出去的那句话：一两短句，像平时发微信那样想到什么说什么，别写成长段。\
+     想多说一句就换行拆开，一条别超过十来个字。\
+     说此刻冒出来的具体小事——刚看见什么、在做什么、忽然记起你们之前聊过的什么；\
+     每次换一件新的，别接着上次那件小事往下编。\
+     别接上一句，别问他为什么没回、别提他多久没说话、别解释为什么现在发；不复述、不总结、不写动作和旁白。";
+
+/// 模型偶尔会把跳过标记写成 `[NO_PROACTIVE]。` 或裹一层空白/标点，
+/// 只做精确相等比较会把标记当正文发到用户手机上。
+fn is_drop_reply(text: &str, marker: &str) -> bool {
+    let t = text.trim();
+    if t == marker {
+        return true;
+    }
+    t.strip_prefix(marker)
+        .map(|rest| {
+            rest.chars()
+                .all(|c| c.is_whitespace() || "。，.、!！?？:：~～".contains(c))
+        })
+        .unwrap_or(false)
+}
+
+/// 提醒内容明确要「语音」时，必须走 send_voice，而不是当普通台词说过去。
+fn note_wants_voice(note: &str) -> bool {
+    const HINTS: [&str; 8] = [
+        "语音",
+        "声音",
+        "说给我听",
+        "说话给我听",
+        "念给我听",
+        "唱给我听",
+        "录一段",
+        "发条语音",
+    ];
+    HINTS.iter().any(|h| note.contains(h))
+}
+
+/// 提醒内容明确要「照片/自拍」时，必须现画一张，而不是只回文字。
+fn note_wants_photo(note: &str) -> bool {
+    const HINTS: [&str; 8] = [
+        "照片",
+        "自拍",
+        "拍一张",
+        "发张图",
+        "发张照片",
+        "看看你",
+        "拍给",
+        "画一张",
+    ];
+    HINTS.iter().any(|h| note.contains(h))
+}
+
+/// 模型偶尔把「以齐悦身份、不换行、不要提到…」这类提示词指令本身写进 note。
+/// 这种 note 不能当提醒内容念给她听，否则她会复述任务说明。
+fn note_looks_like_prompt(note: &str) -> bool {
+    const META: [&str; 6] = ["以齐悦身份", "不换行", "一行，", "不加括号", "不提到", "不要提到"];
+    META.iter().any(|marker| note.contains(marker))
+}
+
+/// 取 note 里真正可用的自然由头：meta 段丢掉，保留最后一句像人话的。
+fn natural_note(note: &str) -> Option<String> {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !note_looks_like_prompt(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    trimmed
+        .split('。')
+        .map(str::trim)
+        .filter(|part| !part.is_empty() && !note_looks_like_prompt(part))
+        .last()
+        .map(|s| s.to_string())
+}
+
+fn build_proactive_prompt(
+    note: &str,
+    reason: &str,
+    _idle_secs: Option<u64>,
+    recent: &[String],
+    now_label: &str,
+    can_media: bool,
+) -> String {
+    let time_line = if now_label.trim().is_empty() {
+        String::new()
+    } else {
+        format!("现在是{}。", now_label.trim())
+    };
+    let recent_line = if recent.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "你最近说过：{}。别重复里面出现过的场景、动作、话题，换一件新的。",
+            recent.join(" / ")
+        )
+    };
+    // 手机通道能收图片/语音。给「可以」而不是「必须」：大多数时候还是随口一句，
+    // 偶尔发张此刻的照片或一条语音，才像真人而不是打卡机器人。
+    let media_line = if can_media {
+        "要是这会儿正好想让他看见你——刚换了衣服、在外面、刚拍了张好看的——\
+         就现画一张（comfyui_generate_image），图好了你自己看过再发。\
+         想让他听见你的声音，就用 send_voice 把这句话说出来，说了就别再重复发文字。\
+         不想发就只说话，别每次都用。"
+    } else {
+        ""
+    };
+    // 提醒内容本身点名要语音/照片时，不能只当一句普通台词说过去——
+    // 和用户聊天里的 forced_image_tool 一个道理，明确意图必须落到工具上。
+    let scrubbed_note = natural_note(note);
+    let media_directive = if !can_media {
+        ""
+    } else if scrubbed_note
+        .as_deref()
+        .map(note_wants_voice)
+        .unwrap_or(false)
+    {
+        "这一条必须用 send_voice 说给他听（text 就是你要说的那句话），不要用文字代替。"
+    } else if scrubbed_note
+        .as_deref()
+        .map(note_wants_photo)
+        .unwrap_or(false)
+    {
+        "这一条必须现画一张照片（comfyui_generate_image），图好了你自己看过再发，不要用文字代替。"
+    } else {
+        ""
+    };
+
     if reason == "autonomous_idle" {
-        let idle_part = idle_secs
-            .map(|secs| format!("用户已经沉默约 {} 秒。", secs))
-            .unwrap_or_default();
         return format!(
-            "[系统·自主主动] {}现在你可以自主决定是否自然地找用户说一句话。\
-             如果上下文里用户刚结束话题、明确不想被打扰、或没有合适切入点，严格只输出 {}。\
-             如果适合开口，就延续最近的话题、关心用户状态，或轻轻开启一个新话题。\
-             直接输出要发送给用户的文本；不要解释你的决策，不要提及系统提示、沉默时间或主动插件。",
-            idle_part, NO_PROACTIVE_MARKER
+            "[系统·自主主动] {time_line}你忽然想起他，想随口说一句。{PROACTIVE_STYLE}{recent_line}\
+             {media_line}实在没话可说，就只输出 {}。",
+            NO_PROACTIVE_MARKER
         );
     }
 
-    if note.is_empty() {
-        return "[系统·主动消息] 距离上次和用户互动已经过去一段时间。现在请你主动、自然地给用户发一条消息——\
-                延续之前的话题或自然地开启新话题，符合你的人设。直接输出要发送给用户的文本；不要在消息里提及这条系统提示，就当是你自己想起来要找他。"
-            .to_string();
-    }
+    let Some(note) = scrubbed_note else {
+        return format!(
+            "[系统·主动消息] {time_line}你想找他说句话。{PROACTIVE_STYLE}{recent_line}{media_line}"
+        );
+    };
 
     format!(
-        "[系统·定时提醒] 你之前安排了一条到期主动消息，备注/任务：{}。\
-         现在只完成这条定时提醒：用一句自然、简短、符合你人设的话告诉用户提醒到了，或完成备注里的要求。\
-         如果备注只是“叫/喊/提醒用户”这类任务，只说时间到了即可。\
-         直接输出要发送给用户的文本；不要延伸新话题，不要问“叫我干嘛”“有什么事”“要做什么”，不要提及系统提示、工具或备注。",
+        "[系统·定时提醒] {time_line}之前说好到点要做的事：{}。{media_directive}\
+         用一句自然的、跟平时一样的话把它办掉：一两短句，短，想到什么说什么。\
+         只办这一件，不延伸新话题，不追问他（不问“叫我干嘛”“有什么事”“要做什么”），\
+         不解释这是提醒，不照抄这句话，不写动作和旁白。{recent_line}{media_line}",
         note
     )
 }
@@ -1028,10 +1720,10 @@ mod tests {
         type Context = Context<Self>;
     }
 
-    impl Handler<RefreshSnapshotsForPeer> for MockSnapshotRefresher {
+    impl Handler<RefreshSnapshotsForQuery> for MockSnapshotRefresher {
         type Result = ();
 
-        fn handle(&mut self, msg: RefreshSnapshotsForPeer, _ctx: &mut Self::Context) {
+        fn handle(&mut self, msg: RefreshSnapshotsForQuery, _ctx: &mut Self::Context) {
             self.peers.lock().push(msg.peer_id);
         }
     }
@@ -1152,6 +1844,19 @@ mod tests {
         }
     }
 
+    // 图片下行加进 from_parts 后测试少传了一个 recipient，补一个空壳 actor。
+    struct MockChatImageStore;
+
+    impl Actor for MockChatImageStore {
+        type Context = Context<Self>;
+    }
+
+    impl Handler<AppendChatImage> for MockChatImageStore {
+        type Result = ();
+
+        fn handle(&mut self, _msg: AppendChatImage, _ctx: &mut Self::Context) {}
+    }
+
     #[derive(Message)]
     #[rtype(result = "Vec<Event>")]
     struct RecordedEvents;
@@ -1234,6 +1939,7 @@ mod tests {
             metrics.clone().recipient(),
             metrics.recipient(),
             store.recipient(),
+            MockChatImageStore.start().recipient(),
         )
         .start();
 
@@ -1293,30 +1999,278 @@ mod tests {
         );
     }
 
+    /// 服务端不再替模型切句：模型写多长就发多长，标点原样保留。
+    /// 分条由模型自己换行决定，客户端只按换行拆气泡。
+    #[actix_rt::test]
+    async fn emit_reply_does_not_rewrite_model_text() {
+        let event_bus = EventBus::new().start();
+        let recorder = EventRecorder {
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+        .start();
+        event_bus
+            .send(Subscribe {
+                topic: "route.message".into(),
+                recipient: recorder.clone().recipient(),
+            })
+            .await
+            .unwrap();
+
+        let raw = "爸爸 人家想快点你要人家快吗人家自己忍不住了 手就快了嗯 人家叫出来了爸爸 \
+                   人家腰都弓起来了人家快到了再一下 人家就嗯 到了人家手指还搁着腿都绷直了缓不过来\
+                   爸爸 人家现在整个人都在抖你还在吗人家想听你说句话";
+        emit_reply_ex(
+            raw,
+            "android",
+            "android:yueyue",
+            None,
+            &event_bus.clone().recipient(),
+            false,
+        )
+        .await;
+        event_bus
+            .send(Event::new("test.flush", serde_json::json!({}), "test"))
+            .await
+            .unwrap();
+
+        let events = recorder.send(RecordedEvents).await.unwrap();
+        let routed = events
+            .iter()
+            .find(|event| event.topic == "route.message")
+            .expect("route.message event");
+        let text = routed.data["text"].as_str().expect("text");
+        assert_eq!(text, raw.trim(), "服务端不能改写模型正文");
+        assert!(!text.contains('\n'), "没有换行的长句不能被代码硬切：{text}");
+    }
+
     #[test]
-    fn proactive_prompt_with_note_is_reminder_only() {
-        let prompt = build_proactive_prompt("3秒后叫主人", "scheduled", None);
+    fn proactive_prompt_with_note_is_reminder_only() {        let prompt = build_proactive_prompt("3秒后叫主人", "scheduled", None, &[], "", false);
 
         assert!(prompt.contains("[系统·定时提醒]"));
-        assert!(prompt.contains("只完成这条定时提醒"));
-        assert!(prompt.contains("不要问“叫我干嘛”"));
+        assert!(prompt.contains("只办这一件"));
+        assert!(prompt.contains("不问“叫我干嘛”"));
     }
 
     #[test]
     fn proactive_prompt_without_note_stays_open_ended() {
-        let prompt = build_proactive_prompt("", "scheduled", None);
+        let prompt = build_proactive_prompt("", "scheduled", None, &[], "", false);
 
         assert!(prompt.contains("[系统·主动消息]"));
         assert!(!prompt.contains("[系统·定时提醒]"));
     }
 
     #[test]
+    fn proactive_prompt_mentions_media_only_when_channel_supports_it() {
+        let with_media = build_proactive_prompt("", "scheduled", None, &[], "", true);
+        assert!(with_media.contains("comfyui_generate_image"), "{with_media}");
+        assert!(with_media.contains("send_voice"), "{with_media}");
+
+        let without_media = build_proactive_prompt("", "scheduled", None, &[], "", false);
+        assert!(!without_media.contains("comfyui_generate_image"));
+        assert!(!without_media.contains("send_voice"));
+    }
+
+    #[test]
+    fn proactive_prompt_forces_voice_or_photo_when_note_asks() {
+        let voice = build_proactive_prompt(
+            "发条语音说想他了",
+            "scheduled",
+            None,
+            &[],
+            "",
+            true,
+        );
+        assert!(voice.contains("必须用 send_voice"), "{voice}");
+
+        let photo = build_proactive_prompt("发张自拍给他", "scheduled", None, &[], "", true);
+        assert!(photo.contains("必须现画一张照片"), "{photo}");
+
+        // 没有点名媒体时不许强推工具，避免每次都发图/发语音。
+        let plain = build_proactive_prompt("叫他吃药", "scheduled", None, &[], "", true);
+        assert!(!plain.contains("必须用 send_voice"), "{plain}");
+        assert!(!plain.contains("必须现画一张照片"), "{plain}");
+
+        // 通道不支持媒体时，即使 note 点名也不提工具。
+        let no_channel = build_proactive_prompt("发条语音", "scheduled", None, &[], "", false);
+        assert!(!no_channel.contains("send_voice"), "{no_channel}");
+    }
+
+    #[test]
     fn proactive_prompt_for_autonomous_idle_is_distinct() {
-        let prompt = build_proactive_prompt("", "autonomous_idle", Some(1800));
+        let prompt = build_proactive_prompt("", "autonomous_idle", Some(1800), &[], "", false);
 
         assert!(prompt.contains("[系统·自主主动]"));
-        assert!(prompt.contains("用户已经沉默约 1800 秒"));
         assert!(prompt.contains(NO_PROACTIVE_MARKER));
-        assert!(prompt.contains("不要提及系统提示、沉默时间或主动插件"));
+        assert!(prompt.contains("想多说一句就换行拆开"));
+    }
+
+    #[test]
+    fn proactive_prompt_hides_scheduling_machinery() {
+        // 沉默秒数、系统/插件这类元信息一旦进提示，模型就会顺着它写台词
+        // （「咋不说话了」「是又在忙吗」），这是主动消息最出戏的来源。
+        for reason in ["autonomous_idle", "scheduled"] {
+            let prompt = build_proactive_prompt("", reason, Some(1800), &[], "", false);
+            assert!(!prompt.contains("1800"), "{reason}: {prompt}");
+            assert!(!prompt.contains("沉默"), "{reason}: {prompt}");
+            assert!(!prompt.contains("自主决定"), "{reason}: {prompt}");
+            assert!(!prompt.contains("主动插件"), "{reason}: {prompt}");
+            assert!(!prompt.contains("系统提示"), "{reason}: {prompt}");
+            assert!(prompt.contains("别问他为什么没回"), "{reason}: {prompt}");
+            // memory-plugin 的 is_control_text 依赖这个前缀切 recent_digest
+            assert!(prompt.starts_with("[系统"), "{reason}: {prompt}");
+        }
+    }
+
+    #[test]
+    fn proactive_prompt_carries_time_and_anti_repeat_hint() {
+        let recent = vec!["刚叠好被子，又想起你了".to_string(), "在吃呢".to_string()];
+        let prompt = build_proactive_prompt(
+            "",
+            "autonomous_idle",
+            Some(900),
+            &recent,
+            "11月14日 周六 22:40",
+            false,
+        );
+
+        assert!(prompt.contains("现在是11月14日 周六 22:40"));
+        assert!(prompt.contains("你最近说过："));
+        assert!(prompt.contains("刚叠好被子"));
+        assert!(prompt.contains("别重复里面出现过的场景、动作、话题"));
+        assert!(prompt.contains("别接着上次那件小事往下编"));
+    }
+
+    #[test]
+    fn proactive_prompt_scrubs_meta_note() {
+        let note = "以齐悦身份主动发一到两句，一行，不换行，不加括号，不提到定时任务。刚刚事后，语气软一点，问他还好吗。";
+        let prompt = build_proactive_prompt(note, "scheduled", None, &[], "", false);
+
+        assert!(prompt.contains("[系统·定时提醒]"));
+        assert!(prompt.contains("刚刚事后"));
+        assert!(!prompt.contains("以齐悦身份"), "{prompt}");
+        assert!(!prompt.contains("不换行"), "{prompt}");
+    }
+
+    #[test]
+    fn proactive_prompt_meta_only_note_falls_back_to_open_message() {
+        let note = "以齐悦身份发一句，一行，不换行，不提到系统。";
+        let prompt = build_proactive_prompt(note, "scheduled", None, &[], "", false);
+
+        assert!(prompt.contains("[系统·主动消息]"));
+        assert!(!prompt.contains("定时提醒"));
+        assert!(!prompt.contains("以齐悦身份"));
+    }
+
+    #[test]
+    fn image_review_streak_allows_three_then_stops_on_fourth() {
+        let mut streak = HashMap::new();
+        for expected in 1..=MAX_CONSECUTIVE_IMAGE_REVIEWS {
+            assert_eq!(bump_image_review_streak(&mut streak, "telegram:42"), expected);
+        }
+        let fourth = bump_image_review_streak(&mut streak, "telegram:42");
+        assert_eq!(fourth, 4);
+        assert!(fourth > MAX_CONSECUTIVE_IMAGE_REVIEWS);
+
+        // 另一个 peer 各算各的。
+        assert_eq!(bump_image_review_streak(&mut streak, "wechat:7"), 1);
+
+        // 用户说话后清零。
+        streak.remove("telegram:42");
+        assert_eq!(bump_image_review_streak(&mut streak, "telegram:42"), 1);
+    }
+
+    #[test]
+    fn chat_activity_user_role_resets_image_review_streak() {
+        let mut streak = HashMap::new();
+        for _ in 0..=MAX_CONSECUTIVE_IMAGE_REVIEWS {
+            bump_image_review_streak(&mut streak, "android:yueyue");
+        }
+        assert!(
+            streak["android:yueyue"] > MAX_CONSECUTIVE_IMAGE_REVIEWS,
+            "连续 4 次后应达到上限"
+        );
+
+        // Android / HTTP 的一轮新用户请求只表现为 chat.activity(role=user)。
+        let data = serde_json::json!({
+            "role": "user",
+            "peer_id": "android:yueyue",
+            "source": "android",
+            "chat_id": "yueyue",
+        });
+        let peer = chat_activity_user_peer(&data).expect("user activity");
+        streak.remove(peer);
+
+        assert_eq!(bump_image_review_streak(&mut streak, "android:yueyue"), 1);
+    }
+
+    #[test]
+    fn chat_activity_non_user_role_or_empty_peer_does_not_reset() {
+        assert!(chat_activity_user_peer(&serde_json::json!({
+            "role": "assistant",
+            "peer_id": "android:yueyue"
+        }))
+        .is_none());
+        assert!(chat_activity_user_peer(&serde_json::json!({"peer_id": "android:yueyue"})).is_none());
+        assert!(chat_activity_user_peer(&serde_json::json!({
+            "role": "user",
+            "peer_id": "   "
+        }))
+        .is_none());
+        assert!(chat_activity_user_peer(&serde_json::json!({"role": "user"})).is_none());
+    }
+
+    #[test]
+    fn image_review_prompt_for_android_keeps_album_flow() {
+        let prompt = build_image_review_prompt("android:yueyue", "g123", "窗边自拍", "/tmp/g123.png");
+
+        assert!(prompt.contains("album_save(job_id=\"g123\""), "{prompt}");
+        assert!(prompt.contains("send_generated(job_id=\"g123\")"), "{prompt}");
+        // 手机端不该被指去调用 IM 发图工具。
+        assert!(!prompt.contains("tg_send_photo"), "{prompt}");
+    }
+
+    #[test]
+    fn image_review_prompt_for_telegram_carries_local_path_and_platform_tool() {
+        let prompt =
+            build_image_review_prompt("telegram:42", "g123", "窗边自拍", "/tmp/g123.png");
+
+        assert!(prompt.contains("file_path=\"/tmp/g123.png\""), "{prompt}");
+        assert!(prompt.contains("tg_send_photo"), "{prompt}");
+        assert!(prompt.contains("wechat_send_image"), "{prompt}");
+        // 关键：非手机端不能让它用只对手机有效的相册流程把图「发出去」。
+        assert!(
+            prompt.contains("不要用 album_save / send_generated 代替发图"),
+            "{prompt}"
+        );
+        // 图片工具算直接发送，会抑制后续正文——要说的话必须随图放进 caption/text。
+        assert!(prompt.contains("caption"), "{prompt}");
+        assert!(prompt.contains("text（wechat_send_image）"), "{prompt}");
+        assert!(prompt.contains("可能不会下发"), "{prompt}");
+    }
+
+    #[test]
+    fn image_review_prompt_without_path_still_points_at_platform_tool() {
+        let prompt = build_image_review_prompt("wechat:7", "g9", "", "");
+
+        assert!(prompt.contains("wechat_send_image"), "{prompt}");
+        assert!(prompt.contains("暂存区"), "{prompt}");
+    }
+
+    #[test]
+    fn drop_reply_marker_tolerates_punctuation_and_whitespace() {
+        assert!(is_drop_reply(NO_PROACTIVE_MARKER, NO_PROACTIVE_MARKER));
+        assert!(is_drop_reply(
+            &format!("  {}。  ", NO_PROACTIVE_MARKER),
+            NO_PROACTIVE_MARKER
+        ));
+        assert!(is_drop_reply(
+            &format!("{}\n", NO_PROACTIVE_MARKER),
+            NO_PROACTIVE_MARKER
+        ));
+        assert!(!is_drop_reply("在干嘛呢", NO_PROACTIVE_MARKER));
+        assert!(!is_drop_reply(
+            &format!("{} 算了还是说一句吧", NO_PROACTIVE_MARKER),
+            NO_PROACTIVE_MARKER
+        ));
     }
 }

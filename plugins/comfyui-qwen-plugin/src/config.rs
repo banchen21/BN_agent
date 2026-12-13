@@ -14,10 +14,15 @@ pub const PLUGIN_NAME: &str = "comfyui-qwen-plugin";
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8188";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 900;
-pub const DEFAULT_WIDTH: u32 = 1024;
+/// 聊天里的手机照片默认按 3:4 竖图出（与自拍观感一致）；
+/// 纯景物场景由 `references::default_size_for_scene` 改回横图。
+/// 早先照搬 `E:\yueyue\tools\qwen_api.py` 的 768 方图，聊天里看着像被裁过。
+pub const DEFAULT_WIDTH: u32 = 768;
 pub const DEFAULT_HEIGHT: u32 = 1024;
-pub const DEFAULT_STEPS: u32 = 25;
+pub const DEFAULT_STEPS: u32 = 8;
 pub const DEFAULT_CFG: f64 = 1.0;
+/// 未指定场景时的策略：auto = 提示词里有人物线索才挂定妆参考。
+pub const DEFAULT_SCENE: &str = "auto";
 pub const DEFAULT_PUBLISH_EVENT: bool = true;
 /// 8GB 显存下 8 张参考图会触发驱动 TDR；默认按安全值 4 张，配置上限保留 1–16。
 pub const DEFAULT_MAX_REFERENCE_IMAGES: u32 = 4;
@@ -43,6 +48,10 @@ pub struct QwenConfig {
     pub publish_event: bool,
     /// 单次编辑允许的参考图数量上限（1–16，默认 4）。
     pub max_reference_images: u32,
+    /// 定妆/房间/校服参考图目录（原 yueyue 的 `refs/`）。
+    pub reference_dir: String,
+    /// 未显式给 scene 时的默认场景（auto 或 SCENES 里的任意一个）。
+    pub default_scene: String,
 }
 
 impl Default for QwenConfig {
@@ -59,6 +68,8 @@ impl Default for QwenConfig {
             output_dir: String::new(),
             publish_event: DEFAULT_PUBLISH_EVENT,
             max_reference_images: DEFAULT_MAX_REFERENCE_IMAGES,
+            reference_dir: super::references::DEFAULT_REFERENCE_DIR.to_string(),
+            default_scene: DEFAULT_SCENE.to_string(),
         }
     }
 }
@@ -101,6 +112,15 @@ impl QwenConfig {
             // 不做钳制：越界值保留原样，由 `validate()` 明确拒绝。
             if let Some(v) = map.get("max_reference_images").and_then(Value::as_u64) {
                 cfg.max_reference_images = v.min(u64::from(u32::MAX)) as u32;
+            }
+            if let Some(v) = map.get("reference_dir").and_then(Value::as_str) {
+                cfg.reference_dir = v.trim().to_string();
+            }
+            if let Some(v) = map.get("default_scene").and_then(Value::as_str) {
+                let value = v.trim().to_ascii_lowercase();
+                if !value.is_empty() {
+                    cfg.default_scene = value;
+                }
             }
         }
         cfg
@@ -205,9 +225,25 @@ impl QwenConfig {
                 cfg.max_reference_images = v.min(u64::from(u32::MAX)) as u32;
             }
         }
+        if !is_explicit("reference_dir") {
+            if let Some(v) = env_non_empty("COMFYUI_QWEN_REFERENCE_DIR") {
+                cfg.reference_dir = v;
+            }
+        }
+        if !is_explicit("default_scene") {
+            if let Some(v) = env_non_empty("COMFYUI_QWEN_DEFAULT_SCENE") {
+                cfg.default_scene = v.to_ascii_lowercase();
+            }
+        }
 
         if cfg.server_url.trim().is_empty() {
             cfg.server_url = DEFAULT_SERVER_URL.to_string();
+        }
+        if cfg.reference_dir.trim().is_empty() {
+            cfg.reference_dir = super::references::DEFAULT_REFERENCE_DIR.to_string();
+        }
+        if cfg.default_scene.trim().is_empty() {
+            cfg.default_scene = DEFAULT_SCENE.to_string();
         }
         cfg
     }
@@ -254,13 +290,15 @@ mod tests {
         let cfg = QwenConfig::default();
         assert_eq!(cfg.server_url, "http://127.0.0.1:8188");
         assert_eq!(cfg.timeout_secs, 900);
-        assert_eq!(cfg.default_width, 1024);
+        assert_eq!(cfg.default_width, 768);
         assert_eq!(cfg.default_height, 1024);
-        assert_eq!(cfg.default_steps, 25);
+        assert_eq!(cfg.default_steps, 8);
         assert_eq!(cfg.default_cfg, 1.0);
         assert!(cfg.default_negative.is_empty());
         assert!(cfg.publish_event);
         assert_eq!(cfg.max_reference_images, 4);
+        assert_eq!(cfg.reference_dir, super::super::references::DEFAULT_REFERENCE_DIR);
+        assert_eq!(cfg.default_scene, "auto");
         cfg.validate().expect("defaults valid");
     }
 
@@ -277,7 +315,9 @@ mod tests {
             "default_negative": "blur",
             "output_dir": " D:/out ",
             "publish_event": false,
-            "max_reference_images": 8
+            "max_reference_images": 8,
+            "reference_dir": " D:/refs ",
+            "default_scene": "INDOOR"
         }));
         assert_eq!(cfg.server_url, "http://10.0.0.2:8188");
         assert_eq!(cfg.timeout_secs, 3600);
@@ -290,6 +330,8 @@ mod tests {
         assert_eq!(cfg.output_dir, "D:/out");
         assert!(!cfg.publish_event);
         assert_eq!(cfg.max_reference_images, 8);
+        assert_eq!(cfg.reference_dir, "D:/refs");
+        assert_eq!(cfg.default_scene, "indoor");
         cfg.validate().expect("8 is within 1..=16");
     }
 
