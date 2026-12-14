@@ -1872,13 +1872,14 @@ fn wants_old_photo(message: &str) -> bool {
 
 /// 用户在要一张新的照片/自拍（现画），而不是翻旧照。
 fn wants_new_photo(message: &str) -> bool {
-    const HINTS: [&str; 45] = [
+    const HINTS: [&str; 47] = [
         "看照片", "看看照片", "看下照片", "看一下照片", "看你的照片", "看看你的照片",
         "照片呢", "发张照片", "发个照片", "发一张照片", "来张照片", "来一张照片",
         "自拍", "看看你", "让我看看你", "让我看你", "想看你", "看看你现在", "看你一眼",
-        "现在的样子", "现拍", "拍一张", "拍张", "画一张", "画张", "长什么样",
+        "现在的样子", "现拍", "拍一张", "拍张", "拍个照", "画一张", "画张", "长什么样",
         "看图", "想看图", "看看图", "看下图", "发张图", "发个图", "发一张图", "来张图",
         "来一张图", "发我看看", "发来看看", "给我看看你", "拍给我看", "画给我看",
+        "爆照",
         "selfie", "send me a photo", "send a pic", "photo of you", "show me you",
     ];
     let lower = message.to_ascii_lowercase();
@@ -1926,9 +1927,11 @@ fn wants_pending_photo(message: &str) -> bool {
 
 /// 用户发来衣服图/描述，要求「穿这个/换装/试穿」。
 fn wants_outfit(message: &str) -> bool {
-    const HINTS: [&str; 16] = [
-        "穿这个", "穿这套", "穿这身", "穿这件", "穿上这个", "换上这", "换装", "试穿", "试衣",
-        "这套衣服", "这件衣服", "同款", "照着穿", "照这个穿", "穿给我看", "想看你穿",
+    const HINTS: [&str; 26] = [
+        "穿这个", "穿这套", "穿这身", "穿这件", "穿这条", "穿这裙", "穿上这个", "穿上这",
+        "换上这", "换这条", "换一件", "换一套", "换给我看", "换上看看", "换装", "试穿",
+        "试衣", "试试这件", "试试这条", "这套衣服", "这件衣服", "同款", "照着穿",
+        "照这个穿", "穿给我看", "想看你穿",
     ];
     HINTS.iter().any(|h| message.contains(h))
 }
@@ -3310,6 +3313,29 @@ mod tests {
     fn outfit_request_is_forced_to_generate_with_user_image() {
         assert!(wants_outfit("穿这个"));
         assert!(wants_outfit("这套衣服穿上看看"));
+        // 口语里更常见的「这条/这裙/换一件」也得认，漏了就是嘴上换装、实际不画。
+        for text in [
+            "穿这条",
+            "你穿这条裙子给我看看",
+            "穿上这裙试试",
+            "换这条",
+            "换一件吧",
+            "换一套新的",
+            "换上看看嘛",
+            "换给我看",
+            "试试这件",
+            "试试这条",
+        ] {
+            assert!(wants_outfit(text), "{text}");
+            assert_eq!(
+                forced_image_tool(text, false),
+                Some("comfyui_generate_image"),
+                "{text}"
+            );
+        }
+        // 单纯让人穿衣服别着凉，不是换装出图。
+        assert!(!wants_outfit("把衣服穿上别着凉"));
+        assert_eq!(forced_image_tool("把衣服穿上别着凉", false), None);
         assert_eq!(
             forced_image_tool("穿这个", true),
             Some("comfyui_generate_image")
@@ -3456,6 +3482,8 @@ mod tests {
             "发张图给我",
             "发我看看",
             "画给我看",
+            "拍个照给我",
+            "爆照",
         ] {
             assert!(wants_new_photo(text), "{text}");
             assert_eq!(

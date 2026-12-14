@@ -1168,13 +1168,58 @@ impl Handler<Event> for PipelineActor {
                     .and_then(|v| v.as_str())
                     .unwrap_or("生成失败");
                 log::warn!("[Pipeline] image gen failed for {peer_id}: {err}");
+                // 以前这里固定回一句「刚想画张图，卡住了，等会儿再试吧。」，
+                // 连试几次就变成复读机。改成让她自己用一两句话交代，
+                // 每轮说法都不一样；这一轮禁用工具，避免对着故障的 ComfyUI 连环重画。
+                let err_short: String = err.chars().take(120).collect();
+                let text = format!(
+                    "（内部提示，不是对方说的话）刚才那张图没画成（原因：{err_short}）。\
+                     用一两句自然的话告诉他这次没画出来，像平时发微信那样；\
+                     不要编原因、别说已经画好了、别提工具/插件/接口/错误码这些词；\
+                     可以说等下再试，但别承诺具体时间，也不用道歉个没完。"
+                );
+                let retry_addr = self.retry_addr.clone();
+                let snapshot_refresher = self.snapshot_refresher.clone();
+                let tool_registry = self.tool_registry.clone();
+                let snapshots = self.snapshots.clone();
+                let rate_limit_addr = self.rate_limit_addr.clone();
+                let token_budget_addr = self.token_budget_addr.clone();
+                let token_usage_addr = self.token_usage_addr.clone();
+                let llm_latency_addr = self.llm_latency_addr.clone();
+                let tool_call_addr = self.tool_call_addr.clone();
+                let error_addr = self.error_addr.clone();
+                let store_addr = self.store_addr.clone();
+                let chat_image_addr = self.chat_image_addr.clone();
                 actix::spawn(async move {
-                    emit_reply(
-                        "刚想画张图，卡住了，等会儿再试吧。",
-                        &source,
-                        &peer_id,
+                    process_message(
+                        text,
+                        source,
+                        peer_id,
+                        String::new(),
                         None,
-                        &event_bus,
+                        None,
+                        None,
+                        None,
+                        None,
+                        retry_addr,
+                        snapshot_refresher,
+                        tool_registry,
+                        snapshots,
+                        event_bus,
+                        rate_limit_addr,
+                        token_budget_addr,
+                        token_usage_addr,
+                        llm_latency_addr,
+                        tool_call_addr,
+                        error_addr,
+                        store_addr,
+                        chat_image_addr,
+                        Some(String::new()), // 内部提示不进聊天记录
+                        false,               // 失败回话这一轮不调工具，避免连环重画
+                        true,
+                        None,
+                        false,
+                        None,
                     )
                     .await;
                 });
