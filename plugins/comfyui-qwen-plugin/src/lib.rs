@@ -768,21 +768,29 @@ fn ensure_reference_limit(count: usize, max_reference_images: u32) -> Result<(),
 
 /// 后台跑完一轮生成：把图放进暂存区，并发布带 `job_id` / `peer_id` 的完成事件。
 /// 主程序订阅后会开「带图自检」回合，由 Agent 亲眼看过再决定存相册 / 发图 / 重画。
-/// 生成失败是不是「ComfyUI 暂时连不上」这类可重试错误。
+/// 生成失败是不是「ComfyUI 暂时连不上 / 显卡或内存一时分不出来」这类可重试错误。
 ///
 /// 2026-12-13 本地实测：ComfyUI 重启的几十秒里，`/history` 和 `/upload/image`
-/// 直接 connection refused，插件一次就判死，用户等半天一张图都没有。
-/// 这类错误重跑一次通常就好了；参数错误、超时、ComfyUI 执行失败不重试，
-/// 免得把真正的失败拖成十几分钟。
+/// 直接 connection refused；同一晚还有 comfy-aimdo 的 VBAR 分页故障
+/// （`Fault failed: 2`）和宿主内存吃紧（`Unable to allocate … float32`）——
+/// 这些都不是提示词/参数的问题，退避几十秒再提一次通常就能过。
+/// 参数错误、真正的等待超时不重试，免得把真正的失败拖成十几分钟。
 fn is_transient_generation_error(err: &str) -> bool {
-    const HINTS: [&str; 5] = [
-        "无法连接 ComfyUI",
+    const HINTS: [&str; 9] = [
+        "无法连接 comfyui",
         "error sending request",
         "connection refused",
-        "Connection refused",
         "连接被拒绝",
+        // comfy-aimdo 的 VBAR 显存分页故障：重新提交一次往往就能分配成功。
+        "fault failed",
+        "vbar oom",
+        // 宿主内存一时吃紧或显存临时不够：退避后重提，别直接判死。
+        "unable to allocate",
+        "cuda out of memory",
+        "out of memory",
     ];
-    HINTS.iter().any(|hint| err.contains(hint))
+    let lower = err.to_ascii_lowercase();
+    HINTS.iter().any(|hint| lower.contains(hint))
 }
 
 fn run_generation_async(
@@ -794,22 +802,24 @@ fn run_generation_async(
     reference_names: Vec<String>,
 ) {
     let prompt = request.prompt.clone();
-    // 连接类错误自动重试 2 次（3s、6s 退避），覆盖 ComfyUI 重启/瞬断。
-    const MAX_ATTEMPTS: usize = 3;
+    // 连接/分配类错误自动重试 5 次（5s、10s、15s、20s、25s 退避，共约 75 秒），
+    // 覆盖 ComfyUI 重启、显存分页故障和宿主内存一时吃紧。
+    const MAX_ATTEMPTS: usize = 6;
     let mut attempt = 0;
     let outcome = loop {
         attempt += 1;
         match state.runtime.block_on(state.engine.generate(mode, &request)) {
             Ok(artifact) => break Ok(artifact),
             Err(e) if attempt < MAX_ATTEMPTS && is_transient_generation_error(&e) => {
+                let backoff = (attempt * 5).min(30);
                 state.logger.warn(format!(
-                    "{} 第 {} 次连接失败，{} 秒后重试：{}",
+                    "{} 第 {} 次可重试失败，{} 秒后重试：{}",
                     mode.as_str(),
                     attempt,
-                    attempt * 3,
+                    backoff,
                     e
                 ));
-                std::thread::sleep(Duration::from_secs((attempt * 3) as u64));
+                std::thread::sleep(Duration::from_secs(backoff as u64));
             }
             Err(e) => break Err(e),
         }
@@ -1125,7 +1135,14 @@ mod tests {
         assert!(is_transient_generation_error(
             "上传参考图失败（无法连接 ComfyUI）：error sending request"
         ));
-        // 参数错误 / 超时 / ComfyUI 执行失败不重试，避免把真正的失败拖长。
+        // 2026-12-13 实测的两类非连接故障：VBAR 分页故障与宿主内存分配失败，
+        // 退避后重提通常能过，也按可重试处理。
+        assert!(is_transient_generation_error("ComfyUI 执行失败：Fault failed: 2"));
+        assert!(is_transient_generation_error(
+            "ComfyUI 执行失败：Unable to allocate 8.44 MiB for an array with shape (1280, 576, 3) and data type float32"
+        ));
+        assert!(is_transient_generation_error("CUDA out of memory. Tried to allocate 2.00 GiB"));
+        // 参数错误 / 超时 / 确定性执行失败不重试，避免把真正的失败拖长。
         assert!(!is_transient_generation_error("提示词不能为空"));
         assert!(!is_transient_generation_error("等待生成结果超时（900 秒）"));
         assert!(!is_transient_generation_error("ComfyUI 执行失败：node error"));
